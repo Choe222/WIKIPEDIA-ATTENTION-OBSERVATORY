@@ -1,5 +1,8 @@
 -include .env
 
+SPARK_IMG        := wiki-obs-spark:0.1
+SPARK_DRIVER_MEM ?= 2g
+
 INGEST_IMG   := wiki-obs-ingest:0.1
 BUCKET       ?=
 AWS_REGION   ?= ap-southeast-2
@@ -27,7 +30,8 @@ TF_RUN = $(CONTAINER_RT) run --rm -it $(USER_FLAGS) \
 	$(TF_IMG)
 
 .PHONY: aws-configure aws-whoami aws-s3-ls aws-audit \
-        tf-init tf-fmt tf-validate tf-plan tf-apply tf-destroy ingest-build ingest-run
+        tf-init tf-fmt tf-validate tf-plan tf-apply tf-destroy ingest-build ingest-run \
+        spark-build spark-silver
 
 aws-configure:
 	mkdir -p $(AWS_DIR) && chmod 700 $(AWS_DIR)
@@ -88,6 +92,31 @@ ingest-run:
 		--bucket $(BUCKET) \
 		--region $(AWS_REGION) \
 		--domains $(DOMAINS) \
+		--start $(START) \
+		--end $(END) \
+		$(EXTRA_ARGS)
+
+spark-build:
+	$(CONTAINER_RT) build \
+		--build-arg UID=$(shell id -u) \
+		--build-arg GID=$(shell id -g) \
+		-t $(SPARK_IMG) ./processing/spark
+
+spark-silver:
+	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is not set. Define BUCKET in .env or pass BUCKET=..." >&2; exit 1)
+	@test -n "$(START)" || (echo "ERROR: START is required (e.g. START=2026-11-01T00)" >&2; exit 1)
+	@test -n "$(END)" || (echo "ERROR: END is required (e.g. END=2026-11-01T00)" >&2; exit 1)
+	$(CONTAINER_RT) run --rm -u $(shell id -u):$(shell id -g) \
+		-v $(AWS_DIR):/home/appuser/.aws:ro \
+		-e AWS_PROFILE=$(AWS_PROFILE) \
+		-e AWS_SDK_LOAD_CONFIG=1 \
+		$(SPARK_IMG) \
+		/opt/spark/bin/spark-submit \
+		--master "local[2]" \
+		--driver-memory $(SPARK_DRIVER_MEM) \
+		/opt/spark/work-dir/jobs/silver_pageviews.py \
+		--bucket $(BUCKET) \
+		--region $(AWS_REGION) \
 		--start $(START) \
 		--end $(END) \
 		$(EXTRA_ARGS)

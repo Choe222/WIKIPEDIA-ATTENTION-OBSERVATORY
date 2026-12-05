@@ -1,0 +1,27 @@
+FROM apache/spark:3.5.3-python3
+
+USER root
+
+ENV ICEBERG_VERSION=1.7.1 \
+    HADOOP_AWS_VERSION=3.3.4 \
+    AWS_SDK_VERSION=1.12.262 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+RUN curl -fsSL -o /opt/spark/jars/iceberg-spark-runtime-3.5_2.12-${ICEBERG_VERSION}.jar \
+      "https://repo1.maven.org/maven2/org/apache/iceberg/iceberg-spark-runtime-3.5_2.12/${ICEBERG_VERSION}/iceberg-spark-runtime-3.5_2.12-${ICEBERG_VERSION}.jar" && \
+    curl -fsSL -o /opt/spark/jars/hadoop-aws-${HADOOP_AWS_VERSION}.jar \
+      "https://repo1.maven.org/maven2/org/apache/hadoop/hadoop-aws/${HADOOP_AWS_VERSION}/hadoop-aws-${HADOOP_AWS_VERSION}.jar" && \
+    curl -fsSL -o /opt/spark/jars/aws-java-sdk-bundle-${AWS_SDK_VERSION}.jar \
+      "https://repo1.maven.org/maven2/com/amazonaws/aws-java-sdk-bundle/${AWS_SDK_VERSION}/aws-java-sdk-bundle-${AWS_SDK_VERSION}.jar"
+
+ARG UID=1000
+ARG GID=1000
+RUN groupadd --gid ${GID} appuser && \
+    useradd --create-home --uid ${UID} --gid ${GID} --shell /bin/bash appuser && \
+    chown -R appuser:appuser /opt/spark/work-dir
+
+WORKDIR /opt/spark/work-dir
+COPY --chown=appuser:appuser jobs/ ./jobs/
+
+USER appuser
