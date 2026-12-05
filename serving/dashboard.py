@@ -67,15 +67,62 @@ for col, (_, row) in zip(cols, today_summary.iterrows()):
     )
 
 if len(summary_df["event_date"].unique()) > 1:
-    fig_trend = px.line(
-        summary_df,
-        x="event_date",
+    trend_col, dow_col = st.columns(2)
+    with trend_col:
+        fig_trend = px.line(
+            summary_df,
+            x="event_date",
+            y="total_views",
+            color="language",
+            markers=True,
+            title="Daily Total Views by Language",
+        )
+        st.plotly_chart(fig_trend, use_container_width=True)
+    with dow_col:
+        dow_order = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+        dow_df = summary_df.copy()
+        dow_df["day_of_week"] = pd.Categorical(
+            pd.to_datetime(dow_df["event_date"]).dt.day_name(),
+            categories=dow_order,
+            ordered=True,
+        )
+        dow_agg = (
+            dow_df.groupby(["day_of_week", "language"], observed=True)["total_views"]
+            .mean()
+            .reset_index()
+        )
+        fig_dow = px.bar(
+            dow_agg,
+            x="day_of_week",
+            y="total_views",
+            color="language",
+            barmode="group",
+            title="Weekly Traffic Pattern (Average Daily Views by Day of Week)",
+        )
+        st.plotly_chart(fig_dow, use_container_width=True)
+
+# Hourly Traffic Pattern for selected date
+st.subheader(f"1b. Hourly Traffic Pattern ({selected_date})")
+hourly_summary_df = client.query_df(
+    f"""
+    SELECT event_hour, language, total_views, desktop_views, mobile_views, page_count
+    FROM wiki_obs.gold_hourly_traffic_summary
+    WHERE event_date = '{selected_date}'
+    ORDER BY event_hour ASC, language ASC
+    """
+)
+if hourly_summary_df.empty:
+    st.info("No hourly traffic summary loaded for this date.")
+else:
+    fig_hourly = px.line(
+        hourly_summary_df,
+        x="event_hour",
         y="total_views",
         color="language",
         markers=True,
-        title="Daily Total Views by Language",
+        title=f"Hourly Pageviews by Language ({selected_date} UTC)",
     )
-    st.plotly_chart(fig_trend, use_container_width=True)
+    st.plotly_chart(fig_hourly, use_container_width=True)
 
 # Section 2: Top Pages & Long-Tail Distribution
 col_left, col_right = st.columns(2)
@@ -132,6 +179,43 @@ with col_right:
         title="Page Count by Daily View Bucket (Log Scale)",
     )
     st.plotly_chart(fig_tail, use_container_width=True)
+
+# Section 2b: Top Pages by Hour
+st.subheader(f"3b. Top {top_n} Pages by Hour ({selected_lang.upper()} — {selected_date})")
+hours_df = client.query_df(
+    f"""
+    SELECT DISTINCT event_hour
+    FROM wiki_obs.gold_pageviews_hourly_top
+    WHERE language = '{selected_lang}' AND event_date = '{selected_date}'
+    ORDER BY event_hour ASC
+    """
+)
+if hours_df.empty:
+    st.info("No hourly top pages loaded for this date and language.")
+else:
+    available_hours = (
+        pd.to_datetime(hours_df["event_hour"]).dt.strftime("%Y-%m-%d %H:%M:%S").tolist()
+    )
+    selected_hour = st.selectbox("UTC Hour", available_hours, index=0)
+    hourly_top_df = client.query_df(
+        f"""
+        SELECT hourly_rank, page_title, hourly_views, desktop_views, mobile_views
+        FROM wiki_obs.gold_pageviews_hourly_top
+        WHERE language = '{selected_lang}'
+          AND event_date = '{selected_date}'
+          AND event_hour = '{selected_hour}'
+        ORDER BY hourly_rank ASC
+        LIMIT {top_n}
+        """
+    )
+    fig_hourly_top = px.bar(
+        hourly_top_df.sort_values("hourly_views", ascending=True),
+        x="hourly_views",
+        y="page_title",
+        orientation="h",
+        title=f"Top Pages at {selected_hour} UTC",
+    )
+    st.plotly_chart(fig_hourly_top, use_container_width=True)
 
 # Section 3: Attention Bursts & Classification
 st.subheader(f"4. Attention Bursts & Classification ({selected_lang.upper()} — {selected_date})")
