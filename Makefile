@@ -31,7 +31,7 @@ TF_RUN = $(CONTAINER_RT) run --rm -it $(USER_FLAGS) \
 
 .PHONY: aws-configure aws-whoami aws-s3-ls aws-audit \
         tf-init tf-fmt tf-validate tf-plan tf-apply tf-destroy ingest-build ingest-run \
-        spark-build spark-silver
+        spark-build spark-silver spark-gold
 
 aws-configure:
 	mkdir -p $(AWS_DIR) && chmod 700 $(AWS_DIR)
@@ -119,4 +119,23 @@ spark-silver:
 		--region $(AWS_REGION) \
 		--start $(START) \
 		--end $(END) \
+		$(EXTRA_ARGS)
+
+spark-gold:
+	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is not set. Define BUCKET in .env or pass BUCKET=..." >&2; exit 1)
+	@test -n "$(START_DATE)" || (echo "ERROR: START_DATE is required (e.g. START_DATE=2026-11-01)" >&2; exit 1)
+	@test -n "$(END_DATE)" || (echo "ERROR: END_DATE is required (e.g. END_DATE=2026-11-01)" >&2; exit 1)
+	$(CONTAINER_RT) run --rm -u $(shell id -u):$(shell id -g) \
+		-v $(AWS_DIR):/home/appuser/.aws:ro \
+		-e AWS_PROFILE=$(AWS_PROFILE) \
+		-e AWS_SDK_LOAD_CONFIG=1 \
+		$(SPARK_IMG) \
+		/opt/spark/bin/spark-submit \
+		--master "local[2]" \
+		--driver-memory $(SPARK_DRIVER_MEM) \
+		/opt/spark/work-dir/jobs/gold_attention_metrics.py \
+		--bucket $(BUCKET) \
+		--region $(AWS_REGION) \
+		--start-date $(START_DATE) \
+		--end-date $(END_DATE) \
 		$(EXTRA_ARGS)
