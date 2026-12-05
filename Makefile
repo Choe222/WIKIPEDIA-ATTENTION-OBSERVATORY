@@ -9,6 +9,7 @@ AWS_DIR      := $(HOME)/.aws
 AWS_PROFILE  ?= wiki-obs
 STACK        ?= bootstrap
 USER_FLAGS   := -u $(shell id -u):$(shell id -g) -e HOME=/tmp
+BACKEND_CFG  := $(if $(wildcard infra/$(STACK)/backend.hcl),-backend-config=backend.hcl,)
 
 TF_RUN = $(CONTAINER_RT) run --rm -it $(USER_FLAGS) \
 	-v $(AWS_DIR):/tmp/.aws:ro \
@@ -18,7 +19,7 @@ TF_RUN = $(CONTAINER_RT) run --rm -it $(USER_FLAGS) \
 	-e AWS_SDK_LOAD_CONFIG=1 \
 	$(TF_IMG)
 
-.PHONY: aws-configure aws-whoami aws-s3-ls \
+.PHONY: aws-configure aws-whoami aws-s3-ls aws-audit \
         tf-init tf-fmt tf-validate tf-plan tf-apply tf-destroy
 
 aws-configure:
@@ -38,8 +39,19 @@ aws-s3-ls:
 		-v $(AWS_DIR):/tmp/.aws:ro \
 		$(AWS_IMG) s3 ls --profile $(AWS_PROFILE)
 
+aws-audit:
+	$(CONTAINER_RT) run --rm $(USER_FLAGS) \
+		-v $(AWS_DIR):/tmp/.aws:ro \
+		$(AWS_IMG) ec2 describe-instances --region ap-southeast-1 --profile $(AWS_PROFILE) \
+		--filters Name=instance-state-name,Values=pending,running,stopping,stopped \
+		--query 'Reservations[].Instances[].[InstanceId,InstanceType,State.Name,Tags[?Key==`Project`].Value|[0]]' --output table
+	$(CONTAINER_RT) run --rm $(USER_FLAGS) \
+		-v $(AWS_DIR):/tmp/.aws:ro \
+		$(AWS_IMG) ec2 describe-volumes --region ap-southeast-1 --profile $(AWS_PROFILE) \
+		--query 'Volumes[].[VolumeId,Size,State,VolumeType]' --output table
+
 tf-init:
-	$(TF_RUN) init
+	$(TF_RUN) init $(BACKEND_CFG)
 
 tf-fmt:
 	$(TF_RUN) fmt -recursive

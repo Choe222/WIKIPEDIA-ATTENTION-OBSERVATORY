@@ -1,4 +1,4 @@
-# Python & uv
+# Python
 .venv/
 __pycache__/
 *.py[cod]
@@ -11,8 +11,9 @@ __pycache__/
 *.key
 *.tfvars
 !*.tfvars.example
+backend.hcl
 
-# Terraform runtime & state (giữ lại .terraform.lock.hcl trong Git)
+# Terraform runtime & state (giữ .terraform.lock.hcl trong Git)
 **/.terraform/
 *.tfstate
 *.tfstate.*
@@ -25,5 +26,3 @@ data/
 *.gz
 *.parquet
 *.csv
-
-
