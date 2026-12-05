@@ -1,8 +1,10 @@
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import gzip
 import logging
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Iterator
@@ -16,6 +18,8 @@ from urllib3.util.retry import Retry
 WIKIMEDIA_BASE_URL = "https://dumps.wikimedia.org/other/pageviews"
 USER_AGENT = "wikipedia-attention-observation/0.1 (data-engineering-study; contact: local-dev)"
 SPOOL_MAX_BYTES = 32 * 1024 * 1024  # 32 MB RAM buffer before spilling to /tmp
+
+_thread_local = threading.local()
 
 logging.basicConfig(
     level=logging.INFO,
@@ -64,6 +68,15 @@ def create_http_session() -> requests.Session:
     session.mount("https://", adapter)
     session.mount("http://", adapter)
     return session
+
+
+def get_thread_clients(region: str) -> tuple[requests.Session, object]:
+    """Return thread-local HTTP session and S3 client for safe concurrent ingestion."""
+    if not hasattr(_thread_local, "http_session"):
+        _thread_local.http_session = create_http_session()
+    if not hasattr(_thread_local, "s3_client"):
+        _thread_local.s3_client = boto3.Session(region_name=region).client("s3")
+    return _thread_local.http_session, _thread_local.s3_client
 
 
 def object_exists(s3_client, bucket: str, key: str) -> bool:
@@ -173,7 +186,13 @@ def parse_args() -> argparse.Namespace:
         default="en,en.m,vi,vi.m",
         help="Comma-separated Wikimedia domain codes to keep",
     )
-    parser.add_argument("--sleep-seconds", type=float, default=1.0, help="Delay between requests")
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=4,
+        help="Number of concurrent hourly download workers (keep <= 4 to respect Wikimedia limits)",
+    )
+    parser.add_argument("--sleep-seconds", type=float, default=0.5, help="Per-worker delay between uploads")
     parser.add_argument("--dry-run", action="store_true", help="Plan actions without uploading")
     return parser.parse_args()
 
@@ -183,17 +202,20 @@ def main() -> int:
     if args.end < args.start:
         logger.error("--end must be greater than or equal to --start")
         return 2
+    if args.workers < 1:
+        logger.error("--workers must be >= 1")
+        return 2
 
     target_domains = {d.strip().encode("utf-8") for d in args.domains.split(",") if d.strip()}
     if not target_domains:
         logger.error("--domains must contain at least one domain code")
         return 2
 
-    session = create_http_session()
-    s3_client = boto3.client("s3", region_name=args.region)
+    hours = list(iter_hours(args.start, args.end))
+    logger.info("Scheduled %d UTC hour(s) with %d worker(s)", len(hours), args.workers)
 
-    counts = {"uploaded": 0, "skipped": 0, "missing": 0, "dry_run": 0}
-    for ts in iter_hours(args.start, args.end):
+    def _run_one(ts: datetime) -> str:
+        session, s3_client = get_thread_clients(args.region)
         status = ingest_hour(
             session=session,
             s3_client=s3_client,
@@ -202,9 +224,16 @@ def main() -> int:
             target_domains=target_domains,
             dry_run=args.dry_run,
         )
-        counts[status] += 1
         if status == "uploaded" and args.sleep_seconds > 0:
             time.sleep(args.sleep_seconds)
+        return status
+
+    counts = {"uploaded": 0, "skipped": 0, "missing": 0, "dry_run": 0}
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        futures = {pool.submit(_run_one, ts): ts for ts in hours}
+        for future in as_completed(futures):
+            status = future.result()
+            counts[status] += 1
 
     logger.info("SUMMARY %s", counts)
     return 0

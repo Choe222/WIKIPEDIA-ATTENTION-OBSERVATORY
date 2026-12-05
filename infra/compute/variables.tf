@@ -22,7 +22,7 @@ variable "ssh_public_key" {
 variable "instance_type" {
   type        = string
   default     = "t3.medium"
-  description = "Must be in IAM allowlist: t3.micro/small/medium, m6i.large/xlarge, c6i.large/xlarge"
+  description = "Must be in IAM allowlist: t3.micro/small/medium, m6i.large/xlarge/4xlarge, c6i.large/xlarge"
 }
 
 variable "root_volume_size_gb" {
@@ -31,8 +31,8 @@ variable "root_volume_size_gb" {
   description = "Root EBS volume size in GB"
 
   validation {
-    condition     = var.root_volume_size_gb >= 20 && var.root_volume_size_gb <= 50
-    error_message = "Root volume size must be between 20 and 50 GB to comply with the IAM policy."
+    condition     = var.root_volume_size_gb >= 20 && var.root_volume_size_gb <= 100
+    error_message = "Root volume size must be between 20 and 100 GB to comply with the IAM policy."
   }
 }
 
