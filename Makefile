@@ -1,3 +1,10 @@
+-include .env
+
+INGEST_IMG   := wiki-obs-ingest:0.1
+BUCKET       ?=
+AWS_REGION   ?= ap-southeast-2
+DOMAINS      ?= en,en.m,vi,vi.m
+
 CONTAINER_RT ?= docker
 AWS_CLI_VER  := 2.43.2
 TF_VER       := 1.17.3
@@ -20,7 +27,7 @@ TF_RUN = $(CONTAINER_RT) run --rm -it $(USER_FLAGS) \
 	$(TF_IMG)
 
 .PHONY: aws-configure aws-whoami aws-s3-ls aws-audit \
-        tf-init tf-fmt tf-validate tf-plan tf-apply tf-destroy
+        tf-init tf-fmt tf-validate tf-plan tf-apply tf-destroy ingest-build ingest-run
 
 aws-configure:
 	mkdir -p $(AWS_DIR) && chmod 700 $(AWS_DIR)
@@ -67,3 +74,20 @@ tf-apply:
 
 tf-destroy:
 	$(TF_RUN) destroy
+
+ingest-build:
+	$(CONTAINER_RT) build -t $(INGEST_IMG) ./ingestion
+
+ingest-run:
+	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is not set. Define BUCKET in .env or pass BUCKET=..." >&2; exit 1)
+	$(CONTAINER_RT) run --rm $(USER_FLAGS) \
+		-v $(AWS_DIR):/tmp/.aws:ro \
+		-e AWS_PROFILE=$(AWS_PROFILE) \
+		-e AWS_SDK_LOAD_CONFIG=1 \
+		$(INGEST_IMG) \
+		--bucket $(BUCKET) \
+		--region $(AWS_REGION) \
+		--domains $(DOMAINS) \
+		--start $(START) \
+		--end $(END) \
+		$(EXTRA_ARGS)
