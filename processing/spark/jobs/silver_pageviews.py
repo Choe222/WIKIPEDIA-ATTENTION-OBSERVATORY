@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import argparse
 import logging
+import re
 import sys
 from datetime import datetime, timedelta, timezone
-from urllib.parse import unquote
 
 from pyspark.sql import DataFrame, SparkSession, functions as F, types as T
 
@@ -40,6 +40,10 @@ EXCLUDED_NAMESPACE_PREFIXES = (
     "Trợ_giúp:",
     "Cổng_thông_tin:",
 )
+EXCLUDED_NAMESPACE_REGEX = (
+    "^(?:" + "|".join(re.escape(p) for p in EXCLUDED_NAMESPACE_PREFIXES) + ")"
+)
+INVALID_PERCENT_ESCAPE_REGEX = r"%(?![0-9A-Fa-f]{2})"
 
 
 def parse_utc_hour(value: str) -> datetime:
@@ -91,12 +95,13 @@ def create_spark_session(bucket: str, region: str, app_name: str) -> SparkSessio
         .getOrCreate()
     )
 
-@F.udf(returnType=T.StringType())
-def safe_url_decode(title: str | None) -> str | None:
-    """Safely percent-decode a Wikimedia page title without failing on malformed escapes."""
-    if title is None:
-        return None
-    return unquote(title)
+def safe_url_decode_expr(col_name: str = "page_title"):
+    """Percent-decode page titles in pure JVM Catalyst without failing on malformed escapes."""
+    col = F.col(col_name)
+    return F.when(
+        col.contains("%") & ~col.rlike(INVALID_PERCENT_ESCAPE_REGEX),
+        F.expr(f"url_decode(replace(`{col_name}`, '+', '%2B'))"),
+    ).otherwise(col)
 
 
 def transform_raw_to_silver(spark: SparkSession, input_paths: list[str]) -> DataFrame:
@@ -133,13 +138,11 @@ def transform_raw_to_silver(spark: SparkSession, input_paths: list[str]) -> Data
                 F.lit("desktop")
             ),
         )
-        .withColumn("page_title", safe_url_decode(F.col("page_title")))
+        .withColumn("page_title", safe_url_decode_expr("page_title"))
         .filter(F.col("page_title").isNotNull() & (F.length(F.col("page_title")) > 0))
         .filter(F.col("page_title") != "-")
+        .filter(~F.col("page_title").rlike(EXCLUDED_NAMESPACE_REGEX))
     )
-
-    for prefix in EXCLUDED_NAMESPACE_PREFIXES:
-        normalized = normalized.filter(~F.col("page_title").startswith(prefix))
 
     return (
         normalized.groupBy("event_hour", "language", "platform", "page_title")
