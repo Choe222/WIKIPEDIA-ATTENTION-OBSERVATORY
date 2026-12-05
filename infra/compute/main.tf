@@ -86,8 +86,9 @@ resource "aws_instance" "compute" {
   }
 
   metadata_options {
-    http_endpoint = "enabled"
-    http_tokens   = "required"
+    http_endpoint               = "enabled"
+    http_tokens                 = "required"
+    http_put_response_hop_limit = 2
   }
 
   root_block_device {
@@ -109,7 +110,7 @@ resource "aws_instance" "compute" {
     shutdown -h +${var.auto_shutdown_minutes} "Auto-terminate watchdog triggered"
 
     apt-get update -y
-    apt-get install -y ca-certificates curl gnupg git
+    apt-get install -y ca-certificates curl gnupg git make tmux
 
     install -m 0755 -d /etc/apt/keyrings
     curl -fsSL https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg

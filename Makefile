@@ -6,8 +6,12 @@ SERVING_NET  := wiki-obs-serving
 REPLAY_IMG   := wiki-obs-replay:0.1
 STREAM_NET   := wiki-obs-stream
 
-SPARK_IMG        := wiki-obs-spark:0.1
-SPARK_DRIVER_MEM ?= 2g
+SPARK_IMG          := wiki-obs-spark:0.1
+SPARK_MASTER       ?= local[16]
+SPARK_DRIVER_MEM   ?= 44g
+SPARK_STREAM_MEM   ?= 32g
+SHUFFLE_PARTITIONS ?= 64
+WORKERS            ?= 4
 
 INGEST_IMG   := wiki-obs-ingest:0.1
 BUCKET       ?=
@@ -24,8 +28,10 @@ TF_IMG       := docker.io/hashicorp/terraform:$(TF_VER)
 AWS_DIR      := $(HOME)/.aws
 AWS_PROFILE  ?= wiki-obs
 STACK        ?= bootstrap
-USER_FLAGS   := -u $(shell id -u):$(shell id -g) -e HOME=/tmp
-BACKEND_CFG  := $(if $(wildcard infra/$(STACK)/backend.hcl),-backend-config=backend.hcl,)
+USER_FLAGS            := -u $(shell id -u):$(shell id -g) -e HOME=/tmp
+AWS_MOUNT_FLAGS       := $(if $(wildcard $(AWS_DIR)),-v $(AWS_DIR):/tmp/.aws:ro -e AWS_PROFILE=$(AWS_PROFILE) -e AWS_SDK_LOAD_CONFIG=1,)
+SPARK_AWS_MOUNT_FLAGS := $(if $(wildcard $(AWS_DIR)),-v $(AWS_DIR):/home/appuser/.aws:ro -e AWS_PROFILE=$(AWS_PROFILE) -e AWS_SDK_LOAD_CONFIG=1,)
+BACKEND_CFG           := $(if $(wildcard infra/$(STACK)/backend.hcl),-backend-config=backend.hcl,)
 
 TF_RUN = $(CONTAINER_RT) run --rm -it $(USER_FLAGS) \
 	-v $(AWS_DIR):/tmp/.aws:ro \
@@ -38,7 +44,7 @@ TF_RUN = $(CONTAINER_RT) run --rm -it $(USER_FLAGS) \
 .PHONY: aws-configure aws-whoami aws-s3-ls aws-audit \
         tf-init tf-fmt tf-validate tf-plan tf-apply tf-destroy ingest-build ingest-run \
         spark-build spark-silver spark-gold stream-up stream-down replay-build replay-run spark-stream \
-        serving-build serving-up serving-down serving-load serving-bench serving-ui
+        serving-build serving-up serving-down serving-load serving-bench serving-ui pull-results
 
 aws-configure:
 	mkdir -p $(AWS_DIR) && chmod 700 $(AWS_DIR)
@@ -91,14 +97,14 @@ ingest-build:
 
 ingest-run:
 	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is not set. Define BUCKET in .env or pass BUCKET=..." >&2; exit 1)
-	$(CONTAINER_RT) run --rm $(USER_FLAGS) \
-		-v $(AWS_DIR):/tmp/.aws:ro \
-		-e AWS_PROFILE=$(AWS_PROFILE) \
-		-e AWS_SDK_LOAD_CONFIG=1 \
+	@test -n "$(START)" || (echo "ERROR: START is required (e.g. START=2026-11-01T00)" >&2; exit 1)
+	@test -n "$(END)" || (echo "ERROR: END is required (e.g. END=2026-11-01T00)" >&2; exit 1)
+	$(CONTAINER_RT) run --rm $(USER_FLAGS) $(AWS_MOUNT_FLAGS) \
 		$(INGEST_IMG) \
 		--bucket $(BUCKET) \
 		--region $(AWS_REGION) \
 		--domains $(DOMAINS) \
+		--workers $(WORKERS) \
 		--start $(START) \
 		--end $(END) \
 		$(EXTRA_ARGS)
@@ -113,14 +119,12 @@ spark-silver:
 	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is not set. Define BUCKET in .env or pass BUCKET=..." >&2; exit 1)
 	@test -n "$(START)" || (echo "ERROR: START is required (e.g. START=2026-11-01T00)" >&2; exit 1)
 	@test -n "$(END)" || (echo "ERROR: END is required (e.g. END=2026-11-01T00)" >&2; exit 1)
-	$(CONTAINER_RT) run --rm -u $(shell id -u):$(shell id -g) \
-		-v $(AWS_DIR):/home/appuser/.aws:ro \
-		-e AWS_PROFILE=$(AWS_PROFILE) \
-		-e AWS_SDK_LOAD_CONFIG=1 \
+	$(CONTAINER_RT) run --rm -u $(shell id -u):$(shell id -g) $(SPARK_AWS_MOUNT_FLAGS) \
 		$(SPARK_IMG) \
 		/opt/spark/bin/spark-submit \
-		--master "local[2]" \
+		--master "$(SPARK_MASTER)" \
 		--driver-memory $(SPARK_DRIVER_MEM) \
+		--conf spark.sql.shuffle.partitions=$(SHUFFLE_PARTITIONS) \
 		/opt/spark/work-dir/jobs/silver_pageviews.py \
 		--bucket $(BUCKET) \
 		--region $(AWS_REGION) \
@@ -132,14 +136,12 @@ spark-gold:
 	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is not set. Define BUCKET in .env or pass BUCKET=..." >&2; exit 1)
 	@test -n "$(START_DATE)" || (echo "ERROR: START_DATE is required (e.g. START_DATE=2026-11-01)" >&2; exit 1)
 	@test -n "$(END_DATE)" || (echo "ERROR: END_DATE is required (e.g. END_DATE=2026-11-01)" >&2; exit 1)
-	$(CONTAINER_RT) run --rm -u $(shell id -u):$(shell id -g) \
-		-v $(AWS_DIR):/home/appuser/.aws:ro \
-		-e AWS_PROFILE=$(AWS_PROFILE) \
-		-e AWS_SDK_LOAD_CONFIG=1 \
+	$(CONTAINER_RT) run --rm -u $(shell id -u):$(shell id -g) $(SPARK_AWS_MOUNT_FLAGS) \
 		$(SPARK_IMG) \
 		/opt/spark/bin/spark-submit \
-		--master "local[2]" \
+		--master "$(SPARK_MASTER)" \
 		--driver-memory $(SPARK_DRIVER_MEM) \
+		--conf spark.sql.shuffle.partitions=$(SHUFFLE_PARTITIONS) \
 		/opt/spark/work-dir/jobs/gold_attention_metrics.py \
 		--bucket $(BUCKET) \
 		--region $(AWS_REGION) \
@@ -160,10 +162,7 @@ replay-run:
 	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is not set. Define BUCKET in .env or pass BUCKET=..." >&2; exit 1)
 	@test -n "$(START)" || (echo "ERROR: START is required (e.g. START=2026-11-01T00)" >&2; exit 1)
 	@test -n "$(END)" || (echo "ERROR: END is required (e.g. END=2026-11-01T00)" >&2; exit 1)
-	$(CONTAINER_RT) run --rm --network $(STREAM_NET) $(USER_FLAGS) \
-		-v $(AWS_DIR):/tmp/.aws:ro \
-		-e AWS_PROFILE=$(AWS_PROFILE) \
-		-e AWS_SDK_LOAD_CONFIG=1 \
+	$(CONTAINER_RT) run --rm --network $(STREAM_NET) $(USER_FLAGS) $(AWS_MOUNT_FLAGS) \
 		$(REPLAY_IMG) \
 		--bucket $(BUCKET) \
 		--region $(AWS_REGION) \
@@ -173,17 +172,16 @@ replay-run:
 
 spark-stream:
 	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is not set. Define BUCKET in .env or pass BUCKET=..." >&2; exit 1)
-	$(CONTAINER_RT) run --rm --name wiki-obs-spark-stream --network $(STREAM_NET) -u $(shell id -u):$(shell id -g) \
-		-v $(AWS_DIR):/home/appuser/.aws:ro \
-		-e AWS_PROFILE=$(AWS_PROFILE) \
-		-e AWS_SDK_LOAD_CONFIG=1 \
+	$(CONTAINER_RT) run --rm --name wiki-obs-spark-stream --network $(STREAM_NET) -u $(shell id -u):$(shell id -g) $(SPARK_AWS_MOUNT_FLAGS) \
 		$(SPARK_IMG) \
 		/opt/spark/bin/spark-submit \
-		--master "local[2]" \
-		--driver-memory $(SPARK_DRIVER_MEM) \
+		--master "$(SPARK_MASTER)" \
+		--driver-memory $(SPARK_STREAM_MEM) \
+		--conf spark.sql.shuffle.partitions=$(SHUFFLE_PARTITIONS) \
 		/opt/spark/work-dir/jobs/stream_pageviews.py \
 		--bucket $(BUCKET) \
 		--region $(AWS_REGION) \
+		--shuffle-partitions $(SHUFFLE_PARTITIONS) \
 		$(EXTRA_ARGS)
 
 serving-build:
@@ -199,10 +197,7 @@ serving-load:
 	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is required (set in local .env or pass BUCKET=...)" >&2; exit 1)
 	@test -n "$(START_DATE)" || (echo "ERROR: START_DATE is required (e.g. START_DATE=2026-11-01)" >&2; exit 1)
 	@test -n "$(END_DATE)" || (echo "ERROR: END_DATE is required (e.g. END_DATE=2026-11-01)" >&2; exit 1)
-	$(CONTAINER_RT) run --rm --network $(SERVING_NET) $(USER_FLAGS) \
-		-v $(AWS_DIR):/tmp/.aws:ro \
-		-e AWS_PROFILE=$(AWS_PROFILE) \
-		-e AWS_SDK_LOAD_CONFIG=1 \
+	$(CONTAINER_RT) run --rm --network $(SERVING_NET) $(USER_FLAGS) $(AWS_MOUNT_FLAGS) \
 		$(SERVING_IMG) \
 		python load_clickhouse.py \
 		--bucket $(BUCKET) \
@@ -213,10 +208,7 @@ serving-load:
 serving-bench:
 	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is required (set in local .env or pass BUCKET=...)" >&2; exit 1)
 	@test -n "$(TARGET_DATE)" || (echo "ERROR: TARGET_DATE is required (e.g. TARGET_DATE=2026-11-01)" >&2; exit 1)
-	$(CONTAINER_RT) run --rm --network $(SERVING_NET) $(USER_FLAGS) \
-		-v $(AWS_DIR):/tmp/.aws:ro \
-		-e AWS_PROFILE=$(AWS_PROFILE) \
-		-e AWS_SDK_LOAD_CONFIG=1 \
+	$(CONTAINER_RT) run --rm --network $(SERVING_NET) $(USER_FLAGS) $(AWS_MOUNT_FLAGS) \
 		$(SERVING_IMG) \
 		python benchmark_raw_vs_preagg.py \
 		--bucket $(BUCKET) \
@@ -230,3 +222,12 @@ serving-ui:
 		-e CH_HOST=clickhouse \
 		$(SERVING_IMG) \
 		streamlit run dashboard.py --server.address=0.0.0.0 --server.port=8501
+
+pull-results:
+	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is required (set in local .env or pass BUCKET=...)" >&2; exit 1)
+	@mkdir -p results
+	$(CONTAINER_RT) run --rm $(USER_FLAGS) $(AWS_MOUNT_FLAGS) \
+		-v "$(CURDIR)/results:/results" \
+		$(AWS_IMG) \
+		s3 sync "s3://$(BUCKET)/experiments/" /results \
+		--region $(AWS_REGION)
