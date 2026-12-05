@@ -1,5 +1,8 @@
 -include .env
 
+SERVING_IMG  := wiki-obs-serving:0.1
+SERVING_NET  := wiki-obs-serving
+
 REPLAY_IMG   := wiki-obs-replay:0.1
 STREAM_NET   := wiki-obs-stream
 
@@ -34,7 +37,8 @@ TF_RUN = $(CONTAINER_RT) run --rm -it $(USER_FLAGS) \
 
 .PHONY: aws-configure aws-whoami aws-s3-ls aws-audit \
         tf-init tf-fmt tf-validate tf-plan tf-apply tf-destroy ingest-build ingest-run \
-        spark-build spark-silver spark-gold stream-up stream-down replay-build replay-run spark-stream
+        spark-build spark-silver spark-gold stream-up stream-down replay-build replay-run spark-stream \
+        serving-build serving-up serving-down serving-load serving-bench serving-ui
 
 aws-configure:
 	mkdir -p $(AWS_DIR) && chmod 700 $(AWS_DIR)
@@ -181,3 +185,48 @@ spark-stream:
 		--bucket $(BUCKET) \
 		--region $(AWS_REGION) \
 		$(EXTRA_ARGS)
+
+serving-build:
+	$(CONTAINER_RT) build -t $(SERVING_IMG) ./serving
+
+serving-up:
+	$(CONTAINER_RT) compose -f serving/docker-compose.yml up -d
+
+serving-down:
+	$(CONTAINER_RT) compose -f serving/docker-compose.yml down -v
+
+serving-load:
+	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is required (set in local .env or pass BUCKET=...)" >&2; exit 1)
+	@test -n "$(START_DATE)" || (echo "ERROR: START_DATE is required (e.g. START_DATE=2026-11-01)" >&2; exit 1)
+	@test -n "$(END_DATE)" || (echo "ERROR: END_DATE is required (e.g. END_DATE=2026-11-01)" >&2; exit 1)
+	$(CONTAINER_RT) run --rm --network $(SERVING_NET) $(USER_FLAGS) \
+		-v $(AWS_DIR):/tmp/.aws:ro \
+		-e AWS_PROFILE=$(AWS_PROFILE) \
+		-e AWS_SDK_LOAD_CONFIG=1 \
+		$(SERVING_IMG) \
+		python load_clickhouse.py \
+		--bucket $(BUCKET) \
+		--region $(AWS_REGION) \
+		--start-date $(START_DATE) \
+		--end-date $(END_DATE)
+
+serving-bench:
+	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is required (set in local .env or pass BUCKET=...)" >&2; exit 1)
+	@test -n "$(TARGET_DATE)" || (echo "ERROR: TARGET_DATE is required (e.g. TARGET_DATE=2026-11-01)" >&2; exit 1)
+	$(CONTAINER_RT) run --rm --network $(SERVING_NET) $(USER_FLAGS) \
+		-v $(AWS_DIR):/tmp/.aws:ro \
+		-e AWS_PROFILE=$(AWS_PROFILE) \
+		-e AWS_SDK_LOAD_CONFIG=1 \
+		$(SERVING_IMG) \
+		python benchmark_raw_vs_preagg.py \
+		--bucket $(BUCKET) \
+		--region $(AWS_REGION) \
+		--target-date $(TARGET_DATE) \
+		$(EXTRA_ARGS)
+
+serving-ui:
+	$(CONTAINER_RT) run --rm --network $(SERVING_NET) \
+		-p 127.0.0.1:8501:8501 \
+		-e CH_HOST=clickhouse \
+		$(SERVING_IMG) \
+		streamlit run dashboard.py --server.address=0.0.0.0 --server.port=8501
