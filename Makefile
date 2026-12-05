@@ -42,12 +42,12 @@ aws-s3-ls:
 aws-audit:
 	$(CONTAINER_RT) run --rm $(USER_FLAGS) \
 		-v $(AWS_DIR):/tmp/.aws:ro \
-		$(AWS_IMG) ec2 describe-instances --region ap-southeast-1 --profile $(AWS_PROFILE) \
+		$(AWS_IMG) ec2 describe-instances --region ap-southeast-2 --profile $(AWS_PROFILE) \
 		--filters Name=instance-state-name,Values=pending,running,stopping,stopped \
 		--query 'Reservations[].Instances[].[InstanceId,InstanceType,State.Name,Tags[?Key==`Project`].Value|[0]]' --output table
 	$(CONTAINER_RT) run --rm $(USER_FLAGS) \
 		-v $(AWS_DIR):/tmp/.aws:ro \
-		$(AWS_IMG) ec2 describe-volumes --region ap-southeast-1 --profile $(AWS_PROFILE) \
+		$(AWS_IMG) ec2 describe-volumes --region ap-southeast-2 --profile $(AWS_PROFILE) \
 		--query 'Volumes[].[VolumeId,Size,State,VolumeType]' --output table
 
 tf-init:
