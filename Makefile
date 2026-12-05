@@ -1,5 +1,8 @@
 -include .env
 
+REPLAY_IMG   := wiki-obs-replay:0.1
+STREAM_NET   := wiki-obs-stream
+
 SPARK_IMG        := wiki-obs-spark:0.1
 SPARK_DRIVER_MEM ?= 2g
 
@@ -31,7 +34,7 @@ TF_RUN = $(CONTAINER_RT) run --rm -it $(USER_FLAGS) \
 
 .PHONY: aws-configure aws-whoami aws-s3-ls aws-audit \
         tf-init tf-fmt tf-validate tf-plan tf-apply tf-destroy ingest-build ingest-run \
-        spark-build spark-silver spark-gold
+        spark-build spark-silver spark-gold stream-up stream-down replay-build replay-run spark-stream
 
 aws-configure:
 	mkdir -p $(AWS_DIR) && chmod 700 $(AWS_DIR)
@@ -138,4 +141,43 @@ spark-gold:
 		--region $(AWS_REGION) \
 		--start-date $(START_DATE) \
 		--end-date $(END_DATE) \
+		$(EXTRA_ARGS)
+
+stream-up:
+	$(CONTAINER_RT) compose -f streaming/docker-compose.yml up -d
+
+stream-down:
+	$(CONTAINER_RT) compose -f streaming/docker-compose.yml down -v
+
+replay-build:
+	$(CONTAINER_RT) build -t $(REPLAY_IMG) ./streaming
+
+replay-run:
+	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is not set. Define BUCKET in .env or pass BUCKET=..." >&2; exit 1)
+	@test -n "$(START)" || (echo "ERROR: START is required (e.g. START=2026-11-01T00)" >&2; exit 1)
+	@test -n "$(END)" || (echo "ERROR: END is required (e.g. END=2026-11-01T00)" >&2; exit 1)
+	$(CONTAINER_RT) run --rm --network $(STREAM_NET) $(USER_FLAGS) \
+		-v $(AWS_DIR):/tmp/.aws:ro \
+		-e AWS_PROFILE=$(AWS_PROFILE) \
+		-e AWS_SDK_LOAD_CONFIG=1 \
+		$(REPLAY_IMG) \
+		--bucket $(BUCKET) \
+		--region $(AWS_REGION) \
+		--start $(START) \
+		--end $(END) \
+		$(EXTRA_ARGS)
+
+spark-stream:
+	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is not set. Define BUCKET in .env or pass BUCKET=..." >&2; exit 1)
+	$(CONTAINER_RT) run --rm --name wiki-obs-spark-stream --network $(STREAM_NET) -u $(shell id -u):$(shell id -g) \
+		-v $(AWS_DIR):/home/appuser/.aws:ro \
+		-e AWS_PROFILE=$(AWS_PROFILE) \
+		-e AWS_SDK_LOAD_CONFIG=1 \
+		$(SPARK_IMG) \
+		/opt/spark/bin/spark-submit \
+		--master "local[2]" \
+		--driver-memory $(SPARK_DRIVER_MEM) \
+		/opt/spark/work-dir/jobs/stream_pageviews.py \
+		--bucket $(BUCKET) \
+		--region $(AWS_REGION) \
 		$(EXTRA_ARGS)
