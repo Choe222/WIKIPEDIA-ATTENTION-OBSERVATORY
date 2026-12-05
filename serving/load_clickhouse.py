@@ -1,11 +1,12 @@
 import argparse
 import logging
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
+from typing import Iterator
 
 import boto3
 import clickhouse_connect
-from pyiceberg.expressions import And, GreaterThanOrEqual, LessThanOrEqual
+from pyiceberg.expressions import EqualTo
 from pyiceberg.table import StaticTable
 
 logging.basicConfig(
@@ -59,6 +60,53 @@ def load_iceberg_static_table(
     )
 
 
+def iter_dates(start_date: date, end_date: date) -> Iterator[date]:
+    """Yield every UTC date in [start_date, end_date] inclusive."""
+    current = start_date
+    while current <= end_date:
+        yield current
+        current += timedelta(days=1)
+
+
+def ensure_clickhouse_tables(ch_client) -> None:
+    """Create hourly serving tables if running against an existing ClickHouse volume."""
+    ch_client.command(
+        """
+        CREATE TABLE IF NOT EXISTS wiki_obs.gold_hourly_traffic_summary (
+            event_date     Date,
+            event_hour     DateTime('UTC'),
+            language       LowCardinality(String),
+            total_views    UInt64,
+            desktop_views  UInt64,
+            mobile_views   UInt64,
+            page_count     UInt64,
+            computed_at    DateTime64(3, 'UTC')
+        )
+        ENGINE = ReplacingMergeTree(computed_at)
+        PARTITION BY toYYYYMM(event_date)
+        ORDER BY (event_date, language, event_hour)
+        """
+    )
+    ch_client.command(
+        """
+        CREATE TABLE IF NOT EXISTS wiki_obs.gold_pageviews_hourly_top (
+            event_date     Date,
+            event_hour     DateTime('UTC'),
+            language       LowCardinality(String),
+            page_title     String,
+            hourly_views   UInt64,
+            desktop_views  UInt64,
+            mobile_views   UInt64,
+            hourly_rank    UInt32,
+            computed_at    DateTime64(3, 'UTC')
+        )
+        ENGINE = ReplacingMergeTree(computed_at)
+        PARTITION BY toYYYYMM(event_date)
+        ORDER BY (language, event_date, event_hour, hourly_rank, page_title)
+        """
+    )
+
+
 def sync_table(
     s3_client,
     ch_client,
@@ -69,32 +117,34 @@ def sync_table(
     start_date: date,
     end_date: date,
 ) -> int:
-    """Read an Iceberg Gold table slice as Arrow and bulk-insert into ClickHouse."""
+    """Read an Iceberg Gold table day-by-day as Arrow and bulk-insert into ClickHouse."""
     table = load_iceberg_static_table(
         s3_client, bucket, region, "gold", iceberg_table_name
     )
-    row_filter = And(
-        GreaterThanOrEqual("event_date", start_date.isoformat()),
-        LessThanOrEqual("event_date", end_date.isoformat()),
-    )
-    arrow_tbl = table.scan(row_filter=row_filter).to_arrow()
-    row_count = arrow_tbl.num_rows
+    total_rows = 0
 
-    if row_count == 0:
-        logger.warning("No rows found in gold.%s for %s..%s", iceberg_table_name, start_date, end_date)
-        return 0
+    for day in iter_dates(start_date, end_date):
+        day_str = day.isoformat()
+        arrow_tbl = table.scan(row_filter=EqualTo("event_date", day_str)).to_arrow()
+        row_count = arrow_tbl.num_rows
 
-    ch_client.command(
-        f"DELETE FROM {ch_table_name} WHERE event_date >= '{start_date}' AND event_date <= '{end_date}'"
-    )
-    if ch_table_name == "wiki_obs.gold_pageviews_daily":
+        if row_count == 0:
+            logger.warning("No rows found in gold.%s for %s", iceberg_table_name, day_str)
+            continue
+
         ch_client.command(
-            f"DELETE FROM wiki_obs.daily_traffic_summary WHERE event_date >= '{start_date}' AND event_date <= '{end_date}'"
+            f"DELETE FROM {ch_table_name} WHERE event_date = '{day_str}'"
         )
+        if ch_table_name == "wiki_obs.gold_pageviews_daily":
+            ch_client.command(
+                f"DELETE FROM wiki_obs.daily_traffic_summary WHERE event_date = '{day_str}'"
+            )
 
-    ch_client.insert_arrow(ch_table_name, arrow_tbl)
-    logger.info("Loaded %d rows into %s", row_count, ch_table_name)
-    return row_count
+        ch_client.insert_arrow(ch_table_name, arrow_tbl)
+        total_rows += row_count
+        logger.info("Loaded %d rows into %s for %s", row_count, ch_table_name, day_str)
+
+    return total_rows
 
 
 def parse_args() -> argparse.Namespace:
@@ -121,6 +171,7 @@ def main() -> int:
     ch_client = clickhouse_connect.get_client(
         host=args.ch_host, port=args.ch_port, username=args.ch_user, database="wiki_obs"
     )
+    ensure_clickhouse_tables(ch_client)
 
     daily_rows = sync_table(
         s3_client,
@@ -129,6 +180,26 @@ def main() -> int:
         args.region,
         "pageviews_daily",
         "wiki_obs.gold_pageviews_daily",
+        args.start_date,
+        args.end_date,
+    )
+    hourly_summary_rows = sync_table(
+        s3_client,
+        ch_client,
+        args.bucket,
+        args.region,
+        "hourly_traffic_summary",
+        "wiki_obs.gold_hourly_traffic_summary",
+        args.start_date,
+        args.end_date,
+    )
+    hourly_top_rows = sync_table(
+        s3_client,
+        ch_client,
+        args.bucket,
+        args.region,
+        "pageviews_hourly_top",
+        "wiki_obs.gold_pageviews_hourly_top",
         args.start_date,
         args.end_date,
     )
@@ -142,7 +213,13 @@ def main() -> int:
         args.start_date,
         args.end_date,
     )
-    logger.info("SYNC COMPLETE daily_rows=%d burst_rows=%d", daily_rows, burst_rows)
+    logger.info(
+        "SYNC COMPLETE daily_rows=%d hourly_summary_rows=%d hourly_top_rows=%d burst_rows=%d",
+        daily_rows,
+        hourly_summary_rows,
+        hourly_top_rows,
+        burst_rows,
+    )
     return 0
 
 

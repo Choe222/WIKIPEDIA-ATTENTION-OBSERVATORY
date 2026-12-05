@@ -60,3 +60,32 @@ SELECT
     count() AS page_count
 FROM wiki_obs.gold_pageviews_daily
 GROUP BY event_date, language;
+
+CREATE TABLE IF NOT EXISTS wiki_obs.gold_hourly_traffic_summary (
+    event_date     Date,
+    event_hour     DateTime('UTC'),
+    language       LowCardinality(String),
+    total_views    UInt64,
+    desktop_views  UInt64,
+    mobile_views   UInt64,
+    page_count     UInt64,
+    computed_at    DateTime64(3, 'UTC')
+)
+ENGINE = ReplacingMergeTree(computed_at)
+PARTITION BY toYYYYMM(event_date)
+ORDER BY (event_date, language, event_hour);
+
+CREATE TABLE IF NOT EXISTS wiki_obs.gold_pageviews_hourly_top (
+    event_date     Date,
+    event_hour     DateTime('UTC'),
+    language       LowCardinality(String),
+    page_title     String,
+    hourly_views   UInt64,
+    desktop_views  UInt64,
+    mobile_views   UInt64,
+    hourly_rank    UInt32,
+    computed_at    DateTime64(3, 'UTC')
+)
+ENGINE = ReplacingMergeTree(computed_at)
+PARTITION BY toYYYYMM(event_date)
+ORDER BY (language, event_date, event_hour, hourly_rank, page_title);
