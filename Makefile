@@ -43,7 +43,7 @@ TF_RUN = $(CONTAINER_RT) run --rm -it $(USER_FLAGS) \
 
 .PHONY: aws-configure aws-whoami aws-s3-ls aws-audit \
         tf-init tf-fmt tf-validate tf-plan tf-apply tf-destroy ingest-build ingest-run \
-        spark-build spark-silver spark-gold stream-up stream-down replay-build replay-run spark-stream \
+        spark-build spark-silver spark-gold spark-bench-layout spark-verify-stream stream-up stream-down replay-build replay-run spark-stream \
         serving-build serving-up serving-down serving-load serving-bench serving-ui pull-results
 
 aws-configure:
@@ -231,3 +231,34 @@ pull-results:
 		$(AWS_IMG) \
 		s3 sync "s3://$(BUCKET)/experiments/" /results \
 		--region $(AWS_REGION)
+
+spark-bench-layout:
+	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is required (set in local .env or pass BUCKET=...)" >&2; exit 1)
+	@test -n "$(START_DATE)" || (echo "ERROR: START_DATE is required (e.g. START_DATE=2026-11-01)" >&2; exit 1)
+	@test -n "$(END_DATE)" || (echo "ERROR: END_DATE is required (e.g. END_DATE=2026-11-01)" >&2; exit 1)
+	$(CONTAINER_RT) run --rm -u $(shell id -u):$(shell id -g) $(SPARK_AWS_MOUNT_FLAGS) \
+		$(SPARK_IMG) \
+		/opt/spark/bin/spark-submit \
+		--master "$(SPARK_MASTER)" \
+		--driver-memory $(SPARK_DRIVER_MEM) \
+		--conf spark.sql.shuffle.partitions=$(SHUFFLE_PARTITIONS) \
+		/opt/spark/work-dir/jobs/benchmark_storage_layout.py \
+		--bucket $(BUCKET) \
+		--region $(AWS_REGION) \
+		--start-date $(START_DATE) \
+		--end-date $(END_DATE) \
+		$(EXTRA_ARGS)
+
+spark-verify-stream:
+	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is required (set in local .env or pass BUCKET=...)" >&2; exit 1)
+	@test -n "$(CHECKPOINT_NAME)" || (echo "ERROR: CHECKPOINT_NAME is required (e.g. CHECKPOINT_NAME=smoke-v2)" >&2; exit 1)
+	$(CONTAINER_RT) run --rm -u $(shell id -u):$(shell id -g) $(SPARK_AWS_MOUNT_FLAGS) \
+		$(SPARK_IMG) \
+		/opt/spark/bin/spark-submit \
+		--master "$(SPARK_MASTER)" \
+		--driver-memory $(SPARK_STREAM_MEM) \
+		/opt/spark/work-dir/jobs/verify_streaming_recovery.py \
+		--bucket $(BUCKET) \
+		--region $(AWS_REGION) \
+		--checkpoint-name $(CHECKPOINT_NAME) \
+		$(EXTRA_ARGS)

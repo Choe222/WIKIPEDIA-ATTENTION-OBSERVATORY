@@ -132,12 +132,12 @@ resource "aws_instance" "compute" {
 resource "aws_cloudwatch_metric_alarm" "idle_terminate" {
   alarm_name          = "wiki-obs-ec2-idle-terminate"
   comparison_operator = "LessThanThreshold"
-  evaluation_periods  = 4
+  evaluation_periods  = 6
   metric_name         = "CPUUtilization"
   namespace           = "AWS/EC2"
   period              = 900
   statistic           = "Average"
-  threshold           = 5
+  threshold           = 2
   treat_missing_data  = "notBreaching"
 
   dimensions = {
