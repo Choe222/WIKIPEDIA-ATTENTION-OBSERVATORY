@@ -1,0 +1,3 @@
+# infra/emr/backend.hcl.example
+bucket = "wiki-obs-lakehouse-replace-with-your-bucket"
+region = "ap-southeast-2"
