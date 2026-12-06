@@ -154,6 +154,17 @@ def build_attention_bursts(
         .withColumn("event_epoch", F.unix_timestamp("event_hour"))
     )
 
+    candidate_pages = (
+        hourly.filter(
+            (F.to_date("event_hour") >= F.lit(start_date))
+            & (F.to_date("event_hour") <= F.lit(end_date))
+            & (F.col("hourly_views") >= F.lit(min_views))
+        )
+        .select("language", "page_title")
+        .distinct()
+    )
+    hourly = hourly.join(candidate_pages, on=["language", "page_title"], how="left_semi")
+
     lookback_seconds = lookback_hours * 3600
     baseline_window = (
         Window.partitionBy("language", "page_title")
