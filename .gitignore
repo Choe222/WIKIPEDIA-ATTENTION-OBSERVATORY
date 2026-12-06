@@ -23,6 +23,7 @@ override.tf.json
 
 # Dữ liệu cục bộ và artifact tạm
 data/
+results/
 *.gz
 *.parquet
 *.csv

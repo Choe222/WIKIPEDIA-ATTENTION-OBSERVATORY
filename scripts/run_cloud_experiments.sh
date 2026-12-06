@@ -64,9 +64,11 @@ wait_for_stream_rows() {
     local total=0
     local attempts=$((timeout_sec / 2))
     for _ in $(seq 1 "${attempts}"); do
-        total=$(grep "STREAM METRICS" "${log_file}" 2>/dev/null \
-            | sed -n 's/.*input_rows=\([0-9]*\).*/\1/p' \
-            | awk '{s+=$1} END{print s+0}')
+        total=$(awk '/STREAM METRICS/ {
+            for (i=1; i<=NF; i++) {
+                if ($i ~ /^input_rows=/) { split($i, a, "="); s += a[2] }
+            }
+        } END { print s + 0 }' "${log_file}" 2>/dev/null || true)
         if [[ "${total}" -ge "${target_rows}" ]]; then
             echo "=== Streaming processed ${total}/${target_rows} cumulative rows ==="
             return 0
@@ -213,6 +215,12 @@ STREAM_LOG="${OUT_DIR}/streaming_experiments.log"
 RATE_CSV="${OUT_DIR}/streaming_rate.csv"
 make stream-up
 wait_for_healthy wiki-obs-kafka
+docker exec wiki-obs-kafka /opt/kafka/bin/kafka-topics.sh \
+    --bootstrap-server localhost:9092 \
+    --create --if-not-exists \
+    --topic wiki.pageviews.raw \
+    --partitions 16 \
+    --replication-factor 1
 
 make spark-stream BUCKET="${BUCKET}" AWS_REGION="${AWS_REGION}" \
     SHUFFLE_PARTITIONS="${STREAM_SHUFFLE_PARTITIONS}" \
