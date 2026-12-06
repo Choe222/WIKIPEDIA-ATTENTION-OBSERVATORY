@@ -26,10 +26,15 @@ def parse_utc_date(value: str) -> date:
         ) from exc
 
 
-def create_spark_session(bucket: str, region: str, app_name: str) -> SparkSession:
-    """Create a SparkSession configured for Apache Iceberg on S3A."""
-    warehouse_path = f"s3a://{bucket}/iceberg-warehouse"
-    return (
+def create_spark_session(
+    bucket: str,
+    region: str,
+    app_name: str,
+    catalog_type: str = "hadoop",
+    warehouse_prefix: str = "iceberg-warehouse",
+) -> SparkSession:
+    """Create a SparkSession configured for Apache Iceberg (Hadoop S3A or AWS Glue)."""
+    builder = (
         SparkSession.builder.appName(app_name)
         .config("spark.sql.session.timeZone", "UTC")
         .config(
@@ -37,18 +42,36 @@ def create_spark_session(bucket: str, region: str, app_name: str) -> SparkSessio
             "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions",
         )
         .config("spark.sql.catalog.lakehouse", "org.apache.iceberg.spark.SparkCatalog")
-        .config("spark.sql.catalog.lakehouse.type", "hadoop")
-        .config("spark.sql.catalog.lakehouse.warehouse", warehouse_path)
-        .config(
-            "spark.hadoop.fs.s3a.aws.credentials.provider",
-            "com.amazonaws.auth.DefaultAWSCredentialsProviderChain",
-        )
-        .config("spark.hadoop.fs.s3a.endpoint", f"s3.{region}.amazonaws.com")
-        .config("spark.hadoop.fs.s3a.endpoint.region", region)
-        .config("spark.hadoop.fs.s3a.fast.upload", "true")
         .config("spark.sql.sources.partitionOverwriteMode", "dynamic")
-        .getOrCreate()
     )
+    if catalog_type == "glue":
+        warehouse_path = f"s3://{bucket}/{warehouse_prefix}"
+        builder = (
+            builder.config(
+                "spark.sql.catalog.lakehouse.catalog-impl",
+                "org.apache.iceberg.aws.glue.GlueCatalog",
+            )
+            .config(
+                "spark.sql.catalog.lakehouse.io-impl",
+                "org.apache.iceberg.aws.s3.S3FileIO",
+            )
+            .config("spark.sql.catalog.lakehouse.warehouse", warehouse_path)
+            .config("spark.sql.catalog.lakehouse.client.region", region)
+        )
+    else:
+        warehouse_path = f"s3a://{bucket}/{warehouse_prefix}"
+        builder = (
+            builder.config("spark.sql.catalog.lakehouse.type", "hadoop")
+            .config("spark.sql.catalog.lakehouse.warehouse", warehouse_path)
+            .config(
+                "spark.hadoop.fs.s3a.aws.credentials.provider",
+                "com.amazonaws.auth.DefaultAWSCredentialsProviderChain",
+            )
+            .config("spark.hadoop.fs.s3a.endpoint", f"s3.{region}.amazonaws.com")
+            .config("spark.hadoop.fs.s3a.endpoint.region", region)
+            .config("spark.hadoop.fs.s3a.fast.upload", "true")
+        )
+    return builder.getOrCreate()
 
 def build_daily_aggregates(
     silver_df: DataFrame, start_date: date, end_date: date
@@ -395,6 +418,17 @@ def parse_args() -> argparse.Namespace:
         default=50,
         help="Top K pages per (UTC hour, language) persisted in gold.pageviews_hourly_top",
     )
+    parser.add_argument(
+        "--catalog-type",
+        choices=["hadoop", "glue"],
+        default="hadoop",
+        help="Iceberg catalog backend (hadoop for local/single-node, glue for distributed EMR)",
+    )
+    parser.add_argument(
+        "--warehouse-prefix",
+        default="iceberg-warehouse",
+        help="S3 prefix for the Iceberg warehouse root",
+    )
     return parser.parse_args()
 
 
@@ -421,6 +455,8 @@ def main() -> int:
         bucket=args.bucket,
         region=args.region,
         app_name="wiki-obs-gold-attention",
+        catalog_type=args.catalog_type,
+        warehouse_prefix=args.warehouse_prefix,
     )
     silver_df = None
     try:

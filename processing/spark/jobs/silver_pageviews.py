@@ -57,24 +57,50 @@ def parse_utc_hour(value: str) -> datetime:
     return dt.replace(tzinfo=timezone.utc)
 
 
-def build_input_paths(bucket: str, start: datetime, end: datetime) -> list[str]:
-    """Build exact S3A paths for every UTC hour in [start, end] inclusive."""
+def build_input_paths(
+    bucket: str, start: datetime, end: datetime, scheme: str = "s3a"
+) -> list[str]:
+    """Build exact S3 paths for every UTC hour in [start, end] inclusive."""
     paths: list[str] = []
     current = start
     while current <= end:
         filename = f"pageviews-{current.strftime('%Y%m%d-%H')}0000.gz"
         paths.append(
-            f"s3a://{bucket}/raw/pageviews/"
+            f"{scheme}://{bucket}/raw/pageviews/"
             f"year={current.strftime('%Y')}/month={current.strftime('%m')}/"
             f"day={current.strftime('%d')}/hour={current.strftime('%H')}/{filename}"
         )
         current += timedelta(hours=1)
     return paths
 
-def create_spark_session(bucket: str, region: str, app_name: str) -> SparkSession:
-    """Create a SparkSession configured for Apache Iceberg on S3A."""
-    warehouse_path = f"s3a://{bucket}/iceberg-warehouse"
-    return (
+
+def filter_existing_paths(spark: SparkSession, paths: list[str]) -> list[str]:
+    """Filter out missing hourly S3 paths (e.g., upstream Wikimedia 404s) before read."""
+    if not paths:
+        return []
+    jvm = spark._jvm
+    hconf = spark._jsc.hadoopConfiguration()
+    fs = jvm.org.apache.hadoop.fs.Path(paths[0]).getFileSystem(hconf)
+    existing = [p for p in paths if fs.exists(jvm.org.apache.hadoop.fs.Path(p))]
+    missing_count = len(paths) - len(existing)
+    if missing_count > 0:
+        logger.warning(
+            "Skipping %d missing raw hour(s) out of %d requested",
+            missing_count,
+            len(paths),
+        )
+    return existing
+
+
+def create_spark_session(
+    bucket: str,
+    region: str,
+    app_name: str,
+    catalog_type: str = "hadoop",
+    warehouse_prefix: str = "iceberg-warehouse",
+) -> SparkSession:
+    """Create a SparkSession configured for Apache Iceberg (Hadoop S3A or AWS Glue)."""
+    builder = (
         SparkSession.builder.appName(app_name)
         .config("spark.sql.session.timeZone", "UTC")
         .config(
@@ -82,18 +108,37 @@ def create_spark_session(bucket: str, region: str, app_name: str) -> SparkSessio
             "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions",
         )
         .config("spark.sql.catalog.lakehouse", "org.apache.iceberg.spark.SparkCatalog")
-        .config("spark.sql.catalog.lakehouse.type", "hadoop")
-        .config("spark.sql.catalog.lakehouse.warehouse", warehouse_path)
-        .config(
-            "spark.hadoop.fs.s3a.aws.credentials.provider",
-            "com.amazonaws.auth.DefaultAWSCredentialsProviderChain",
-        )
-        .config("spark.hadoop.fs.s3a.endpoint", f"s3.{region}.amazonaws.com")
-        .config("spark.hadoop.fs.s3a.endpoint.region", region)
-        .config("spark.hadoop.fs.s3a.fast.upload", "true")
         .config("spark.sql.sources.partitionOverwriteMode", "dynamic")
-        .getOrCreate()
+        .config("spark.sql.files.ignoreMissingFiles", "true")
     )
+    if catalog_type == "glue":
+        warehouse_path = f"s3://{bucket}/{warehouse_prefix}"
+        builder = (
+            builder.config(
+                "spark.sql.catalog.lakehouse.catalog-impl",
+                "org.apache.iceberg.aws.glue.GlueCatalog",
+            )
+            .config(
+                "spark.sql.catalog.lakehouse.io-impl",
+                "org.apache.iceberg.aws.s3.S3FileIO",
+            )
+            .config("spark.sql.catalog.lakehouse.warehouse", warehouse_path)
+            .config("spark.sql.catalog.lakehouse.client.region", region)
+        )
+    else:
+        warehouse_path = f"s3a://{bucket}/{warehouse_prefix}"
+        builder = (
+            builder.config("spark.sql.catalog.lakehouse.type", "hadoop")
+            .config("spark.sql.catalog.lakehouse.warehouse", warehouse_path)
+            .config(
+                "spark.hadoop.fs.s3a.aws.credentials.provider",
+                "com.amazonaws.auth.DefaultAWSCredentialsProviderChain",
+            )
+            .config("spark.hadoop.fs.s3a.endpoint", f"s3.{region}.amazonaws.com")
+            .config("spark.hadoop.fs.s3a.endpoint.region", region)
+            .config("spark.hadoop.fs.s3a.fast.upload", "true")
+        )
+    return builder.getOrCreate()
 
 def safe_url_decode_expr(col_name: str = "page_title"):
     """Percent-decode page titles in pure JVM Catalyst without failing on malformed escapes."""
@@ -203,6 +248,17 @@ def parse_args() -> argparse.Namespace:
         default="day_lang",
         help="Iceberg partitioning strategy for storage layout experiments",
     )
+    parser.add_argument(
+        "--catalog-type",
+        choices=["hadoop", "glue"],
+        default="hadoop",
+        help="Iceberg catalog backend (hadoop for local/single-node, glue for distributed EMR)",
+    )
+    parser.add_argument(
+        "--warehouse-prefix",
+        default="iceberg-warehouse",
+        help="S3 prefix for the Iceberg warehouse root",
+    )
     return parser.parse_args()
 
 
@@ -212,15 +268,22 @@ def main() -> int:
         logger.error("--end must be greater than or equal to --start")
         return 2
 
-    input_paths = build_input_paths(args.bucket, args.start, args.end)
-    logger.info("Processing %d hourly raw file(s) into %s", len(input_paths), args.table)
+    scheme = "s3" if args.catalog_type == "glue" else "s3a"
+    candidate_paths = build_input_paths(args.bucket, args.start, args.end, scheme=scheme)
 
     spark = create_spark_session(
         bucket=args.bucket,
         region=args.region,
         app_name="wiki-obs-silver-pageviews",
+        catalog_type=args.catalog_type,
+        warehouse_prefix=args.warehouse_prefix,
     )
     try:
+        input_paths = filter_existing_paths(spark, candidate_paths)
+        if not input_paths:
+            logger.error("No existing raw files found in range %s..%s", args.start, args.end)
+            return 1
+        logger.info("Processing %d hourly raw file(s) into %s", len(input_paths), args.table)
         ensure_silver_table(spark, args.table, args.partition_layout)
         silver_df = transform_raw_to_silver(spark, input_paths)
 
