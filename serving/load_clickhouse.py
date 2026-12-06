@@ -45,16 +45,28 @@ def get_iceberg_s3_properties(region: str) -> dict[str, str]:
 
 
 def load_iceberg_static_table(
-    s3_client, bucket: str, region: str, namespace: str, table: str
+    s3_client,
+    bucket: str,
+    region: str,
+    namespace: str,
+    table: str,
+    catalog_type: str = "hadoop",
+    warehouse_prefix: str = "iceberg-warehouse",
+    glue_client=None,
 ) -> StaticTable:
-    """Resolve the latest HadoopCatalog metadata file via version-hint.text."""
-    hint_key = f"iceberg-warehouse/{namespace}/{table}/metadata/version-hint.text"
-    hint_obj = s3_client.get_object(Bucket=bucket, Key=hint_key)
-    version = hint_obj["Body"].read().decode("utf-8").strip()
-    metadata_uri = (
-        f"s3://{bucket}/iceberg-warehouse/{namespace}/{table}/metadata/v{version}.metadata.json"
-    )
-    logger.info("Resolved latest Iceberg metadata: %s", metadata_uri)
+    """Resolve the latest Iceberg metadata file from HadoopCatalog or AWS Glue Catalog."""
+    if catalog_type == "glue":
+        glue = glue_client or boto3.client("glue", region_name=region)
+        resp = glue.get_table(DatabaseName=namespace, Name=table)
+        metadata_uri = resp["Table"]["Parameters"]["metadata_location"]
+    else:
+        hint_key = f"{warehouse_prefix}/{namespace}/{table}/metadata/version-hint.text"
+        hint_obj = s3_client.get_object(Bucket=bucket, Key=hint_key)
+        version = hint_obj["Body"].read().decode("utf-8").strip()
+        metadata_uri = (
+            f"s3://{bucket}/{warehouse_prefix}/{namespace}/{table}/metadata/v{version}.metadata.json"
+        )
+    logger.info("Resolved latest Iceberg metadata (%s): %s", catalog_type, metadata_uri)
     return StaticTable.from_metadata(
         metadata_uri, properties=get_iceberg_s3_properties(region)
     )
@@ -116,10 +128,18 @@ def sync_table(
     ch_table_name: str,
     start_date: date,
     end_date: date,
+    catalog_type: str = "hadoop",
+    warehouse_prefix: str = "iceberg-warehouse",
 ) -> int:
     """Read an Iceberg Gold table day-by-day as Arrow and bulk-insert into ClickHouse."""
     table = load_iceberg_static_table(
-        s3_client, bucket, region, "gold", iceberg_table_name
+        s3_client,
+        bucket,
+        region,
+        "gold",
+        iceberg_table_name,
+        catalog_type=catalog_type,
+        warehouse_prefix=warehouse_prefix,
     )
     total_rows = 0
 
@@ -158,6 +178,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ch-user", default="wiki_obs", help="ClickHouse username")
     parser.add_argument("--start-date", required=True, type=parse_utc_date, help="Start UTC date (YYYY-MM-DD)")
     parser.add_argument("--end-date", required=True, type=parse_utc_date, help="End UTC date inclusive (YYYY-MM-DD)")
+    parser.add_argument(
+        "--catalog-type",
+        choices=["hadoop", "glue"],
+        default="hadoop",
+        help="Iceberg catalog backend (hadoop for local/single-node, glue for distributed EMR)",
+    )
+    parser.add_argument(
+        "--warehouse-prefix",
+        default="iceberg-warehouse",
+        help="S3 prefix for HadoopCatalog warehouse root",
+    )
     return parser.parse_args()
 
 
@@ -182,6 +213,8 @@ def main() -> int:
         "wiki_obs.gold_pageviews_daily",
         args.start_date,
         args.end_date,
+        catalog_type=args.catalog_type,
+        warehouse_prefix=args.warehouse_prefix,
     )
     hourly_summary_rows = sync_table(
         s3_client,
@@ -192,6 +225,8 @@ def main() -> int:
         "wiki_obs.gold_hourly_traffic_summary",
         args.start_date,
         args.end_date,
+        catalog_type=args.catalog_type,
+        warehouse_prefix=args.warehouse_prefix,
     )
     hourly_top_rows = sync_table(
         s3_client,
@@ -202,6 +237,8 @@ def main() -> int:
         "wiki_obs.gold_pageviews_hourly_top",
         args.start_date,
         args.end_date,
+        catalog_type=args.catalog_type,
+        warehouse_prefix=args.warehouse_prefix,
     )
     burst_rows = sync_table(
         s3_client,
@@ -212,6 +249,8 @@ def main() -> int:
         "wiki_obs.gold_attention_bursts",
         args.start_date,
         args.end_date,
+        catalog_type=args.catalog_type,
+        warehouse_prefix=args.warehouse_prefix,
     )
     logger.info(
         "SYNC COMPLETE daily_rows=%d hourly_summary_rows=%d hourly_top_rows=%d burst_rows=%d",
