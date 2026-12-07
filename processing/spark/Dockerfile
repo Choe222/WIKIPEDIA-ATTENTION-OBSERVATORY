@@ -9,7 +9,8 @@ ENV SPARK_VERSION=3.5.3 \
     KAFKA_CLIENTS_VERSION=3.4.1 \
     COMMONS_POOL2_VERSION=2.11.1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/opt/spark/work-dir
 
 RUN curl -fsSL -o /opt/spark/jars/iceberg-spark-runtime-3.5_2.12-${ICEBERG_VERSION}.jar \
       "https://repo1.maven.org/maven2/org/apache/iceberg/iceberg-spark-runtime-3.5_2.12/${ICEBERG_VERSION}/iceberg-spark-runtime-3.5_2.12-${ICEBERG_VERSION}.jar" && \
@@ -33,6 +34,7 @@ RUN groupadd --gid ${GID} appuser && \
     chown -R appuser:appuser /opt/spark/work-dir
 
 WORKDIR /opt/spark/work-dir
-COPY --chown=appuser:appuser jobs/ ./jobs/
+COPY --chown=appuser:appuser processing/common/ ./processing/common/
+COPY --chown=appuser:appuser processing/spark/jobs/ ./jobs/
 
 USER appuser
