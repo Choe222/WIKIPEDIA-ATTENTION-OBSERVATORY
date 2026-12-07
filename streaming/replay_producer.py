@@ -1,15 +1,30 @@
+from __future__ import annotations
+
 import argparse
+from datetime import datetime, timedelta, timezone
 import gzip
 import json
 import logging
 import sys
 import time
-from datetime import datetime, timedelta, timezone
 from typing import Iterator
-from urllib.parse import unquote
 
 import boto3
 from confluent_kafka import Producer
+
+try:
+    from processing.common.normalization import (
+        ALLOWED_DOMAINS,
+        normalize_raw_pageview_line,
+    )
+except ImportError:
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from processing.common.normalization import (
+        ALLOWED_DOMAINS,
+        normalize_raw_pageview_line,
+    )
 
 logging.basicConfig(
     level=logging.INFO,
@@ -17,6 +32,24 @@ logging.basicConfig(
     stream=sys.stdout,
 )
 logger = logging.getLogger(__name__)
+
+
+class DeliveryTracker:
+    """Track Kafka delivery callbacks so enqueue counts are never mistaken for delivered records."""
+
+    def __init__(self) -> None:
+        self.delivered = 0
+        self.failed = 0
+        self.last_error: str | None = None
+
+    def callback(self, err, _msg) -> None:
+        if err is not None:
+            self.failed += 1
+            self.last_error = str(err)
+            if self.failed <= 5:
+                logger.error("Kafka delivery FAILED: %s", err)
+        else:
+            self.delivered += 1
 
 
 def parse_utc_hour(value: str) -> datetime:
@@ -46,29 +79,25 @@ def build_s3_key(ts: datetime, prefix: str = "raw/pageviews") -> str:
         f"/day={ts.strftime('%d')}/hour={ts.strftime('%H')}/{filename}"
     )
 
-def parse_pageview_line(raw_line: bytes, event_hour_iso: str) -> dict | None:
-    """Parse one raw Wikimedia pageview line into a structured JSON-ready dict."""
-    parts = raw_line.decode("utf-8", errors="replace").strip().split(" ")
-    if len(parts) < 3:
-        return None
-    domain_code, raw_title, raw_views = parts[0], parts[1], parts[2]
-    if domain_code not in ("en", "en.m", "vi", "vi.m"):
-        return None
-    try:
-        views = int(raw_views)
-    except ValueError:
-        return None
-    if views <= 0:
-        return None
 
-    language = domain_code.split(".")[0]
-    platform = "mobile" if domain_code.endswith(".m") else "desktop"
+def parse_pageview_line(
+    raw_line: bytes,
+    event_hour_iso: str,
+    line_no: int = 0,
+    allowed_domains: tuple[str, ...] = ALLOWED_DOMAINS,
+) -> dict | None:
+    """Parse one raw Wikimedia line using the exact shared Silver normalization contract."""
+    normalized = normalize_raw_pageview_line(raw_line, allowed_domains=allowed_domains)
+    if normalized is None:
+        return None
+    language, platform, page_title, views = normalized
     return {
         "event_hour": event_hour_iso,
         "language": language,
         "platform": platform,
-        "page_title": unquote(raw_title),
+        "page_title": page_title,
         "view_count": views,
+        "line_id": f"{event_hour_iso}:{line_no}",
         "emitted_at": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -81,57 +110,78 @@ def replay_hour(
     ts: datetime,
     rate_limit: float,
     max_events: int,
-) -> int:
-    """Stream one historical hourly S3 gzip file into Kafka at a controlled rate."""
+    flush_timeout: float = 30.0,
+) -> dict[str, int]:
+    """Stream one historical hourly S3 gzip file into Kafka with verified delivery accounting."""
     key = build_s3_key(ts)
     event_hour_iso = ts.strftime("%Y-%m-%dT%H:00:00Z")
     logger.info("REPLAY START s3://%s/%s -> topic=%s", bucket, key, topic)
 
     obj = s3_client.get_object(Bucket=bucket, Key=key)
-    sent = 0
+    tracker = DeliveryTracker()
+    enqueued = 0
     window_start = time.monotonic()
 
     with gzip.GzipFile(fileobj=obj["Body"], mode="rb") as gz:
-        for raw_line in gz:
-            event = parse_pageview_line(raw_line, event_hour_iso)
+        for line_no, raw_line in enumerate(gz, start=1):
+            event = parse_pageview_line(raw_line, event_hour_iso, line_no=line_no)
             if event is None:
                 continue
 
-            msg_key = f"{event['language']}:{event['page_title']}".encode("utf-8")
+            msg_key = f"{event['language']}:{event['platform']}:{event['page_title']}".encode("utf-8")
             msg_val = json.dumps(event, ensure_ascii=False).encode("utf-8")
 
             while True:
                 try:
-                    producer.produce(topic=topic, key=msg_key, value=msg_val)
+                    producer.produce(
+                        topic=topic,
+                        key=msg_key,
+                        value=msg_val,
+                        on_delivery=tracker.callback,
+                    )
                     break
                 except BufferError:
                     producer.poll(0.1)
 
-            sent += 1
-            if sent % 500 == 0:
+            enqueued += 1
+            if enqueued % 500 == 0:
                 producer.poll(0)
 
             if rate_limit > 0:
-                expected_elapsed = sent / rate_limit
+                expected_elapsed = enqueued / rate_limit
                 actual_elapsed = time.monotonic() - window_start
                 if expected_elapsed > actual_elapsed:
                     time.sleep(expected_elapsed - actual_elapsed)
 
-            if max_events > 0 and sent >= max_events:
+            if max_events > 0 and enqueued >= max_events:
                 break
 
-    producer.flush(timeout=30)
+    remaining = producer.flush(timeout=flush_timeout)
     elapsed = max(time.monotonic() - window_start, 1e-6)
-    logger.info(
-        "REPLAY DONE key=%s sent=%d elapsed=%.2fs effective_rate=%.1f events/s",
-        key,
-        sent,
-        elapsed,
-        sent / elapsed,
-    )
-    return sent
+    stats = {
+        "enqueued": enqueued,
+        "delivered": tracker.delivered,
+        "failed": tracker.failed,
+        "pending_after_flush": int(remaining),
+    }
 
-def parse_args() -> argparse.Namespace:
+    if tracker.failed > 0 or remaining > 0 or tracker.delivered != enqueued:
+        raise RuntimeError(
+            f"Kafka delivery incomplete for {key}: {stats} (last_error={tracker.last_error})"
+        )
+
+    logger.info(
+        "REPLAY DONE key=%s delivered=%d/%d elapsed=%.2fs effective_rate=%.1f events/s",
+        key,
+        tracker.delivered,
+        enqueued,
+        elapsed,
+        tracker.delivered / elapsed,
+    )
+    return stats
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Replay historical S3 Wikimedia pageview dumps into Kafka."
     )
@@ -153,11 +203,23 @@ def parse_args() -> argparse.Namespace:
         default=0,
         help="Optional cap on events per hour for quick smoke tests (0 for full file)",
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--acks",
+        default="all",
+        choices=["all", "1", "0"],
+        help="Kafka producer acks setting (default: all; note single-broker HA still requires RF>=3)",
+    )
+    parser.add_argument(
+        "--flush-timeout",
+        type=float,
+        default=30.0,
+        help="Seconds to wait for broker delivery acknowledgements on flush",
+    )
+    return parser.parse_args(argv)
 
 
-def main() -> int:
-    args = parse_args()
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
     if args.end < args.start:
         logger.error("--end must be greater than or equal to --start")
         return 2
@@ -169,23 +231,30 @@ def main() -> int:
             "linger.ms": 20,
             "batch.size": 65536,
             "compression.type": "lz4",
-            "acks": "1",
+            "acks": args.acks,
+            "enable.idempotence": args.acks == "all",
         }
     )
 
-    total_sent = 0
-    for ts in iter_hours(args.start, args.end):
-        total_sent += replay_hour(
-            s3_client=s3_client,
-            producer=producer,
-            bucket=args.bucket,
-            topic=args.topic,
-            ts=ts,
-            rate_limit=args.rate_limit,
-            max_events=args.max_events,
-        )
+    total_delivered = 0
+    try:
+        for ts in iter_hours(args.start, args.end):
+            stats = replay_hour(
+                s3_client=s3_client,
+                producer=producer,
+                bucket=args.bucket,
+                topic=args.topic,
+                ts=ts,
+                rate_limit=args.rate_limit,
+                max_events=args.max_events,
+                flush_timeout=args.flush_timeout,
+            )
+            total_delivered += stats["delivered"]
+    except Exception as exc:
+        logger.error("REPLAY FAILED: %s", exc)
+        return 1
 
-    logger.info("REPLAY SUMMARY total_sent=%d", total_sent)
+    logger.info("REPLAY SUMMARY total_delivered=%d", total_delivered)
     return 0
 
 
