@@ -1,6 +1,6 @@
 resource "aws_s3_bucket" "lakehouse" {
   bucket        = var.bucket_name
-  force_destroy = true
+  force_destroy = var.force_destroy
 }
 
 resource "aws_s3_bucket_public_access_block" "lakehouse" {
@@ -62,12 +62,13 @@ resource "aws_s3_bucket_lifecycle_configuration" "lakehouse" {
     }
   }
 
+  # Only expire explicitly retired checkpoints; never apply blanket TTL to active checkpoints/.
   rule {
-    id     = "expire-streaming-checkpoints"
+    id     = "expire-retired-streaming-checkpoints"
     status = "Enabled"
 
     filter {
-      prefix = "checkpoints/"
+      prefix = "checkpoints-retired/"
     }
 
     expiration {

@@ -13,10 +13,12 @@ SPARK_STREAM_MEM   ?= 32g
 SHUFFLE_PARTITIONS ?= 64
 WORKERS            ?= 4
 
-INGEST_IMG   := wiki-obs-ingest:0.1
-BUCKET       ?=
-AWS_REGION   ?= ap-southeast-2
-DOMAINS      ?= en,en.m,vi,vi.m
+INGEST_IMG       := wiki-obs-ingest:0.1
+BUCKET           ?=
+AWS_REGION       ?= ap-southeast-2
+DOMAINS          ?= en,en.m,vi,vi.m
+CATALOG_TYPE     ?= hadoop
+WAREHOUSE_PREFIX ?= iceberg-warehouse
 
 CONTAINER_RT ?= docker
 AWS_CLI_VER  := 2.43.2
@@ -43,8 +45,9 @@ TF_RUN = $(CONTAINER_RT) run --rm -it $(USER_FLAGS) \
 
 .PHONY: aws-configure aws-whoami aws-s3-ls aws-audit \
         tf-init tf-fmt tf-validate tf-plan tf-apply tf-destroy ingest-build ingest-run \
-        spark-build spark-silver spark-gold spark-bench-layout spark-verify-stream stream-up stream-down replay-build replay-run spark-stream \
-        serving-build serving-up serving-down serving-load serving-bench serving-ui pull-results
+        spark-build spark-silver spark-gold spark-maintenance spark-bench-layout spark-verify-stream \
+        stream-up stream-down stream-reset replay-build replay-run spark-stream \
+        serving-build serving-up serving-down serving-reset serving-load serving-bench serving-ui pull-results test
 
 aws-configure:
 	mkdir -p $(AWS_DIR) && chmod 700 $(AWS_DIR)
@@ -113,7 +116,8 @@ spark-build:
 	$(CONTAINER_RT) build \
 		--build-arg UID=$(shell id -u) \
 		--build-arg GID=$(shell id -g) \
-		-t $(SPARK_IMG) ./processing/spark
+		-f ./processing/spark/Dockerfile \
+		-t $(SPARK_IMG) .
 
 spark-silver:
 	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is not set. Define BUCKET in .env or pass BUCKET=..." >&2; exit 1)
@@ -128,6 +132,8 @@ spark-silver:
 		/opt/spark/work-dir/jobs/silver_pageviews.py \
 		--bucket $(BUCKET) \
 		--region $(AWS_REGION) \
+		--catalog-type $(CATALOG_TYPE) \
+		--warehouse-prefix $(WAREHOUSE_PREFIX) \
 		--start $(START) \
 		--end $(END) \
 		$(EXTRA_ARGS)
@@ -145,18 +151,38 @@ spark-gold:
 		/opt/spark/work-dir/jobs/gold_attention_metrics.py \
 		--bucket $(BUCKET) \
 		--region $(AWS_REGION) \
+		--catalog-type $(CATALOG_TYPE) \
+		--warehouse-prefix $(WAREHOUSE_PREFIX) \
 		--start-date $(START_DATE) \
 		--end-date $(END_DATE) \
+		$(EXTRA_ARGS)
+
+spark-maintenance:
+	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is not set. Define BUCKET in .env or pass BUCKET=..." >&2; exit 1)
+	$(CONTAINER_RT) run --rm -u $(shell id -u):$(shell id -g) $(SPARK_AWS_MOUNT_FLAGS) \
+		$(SPARK_IMG) \
+		/opt/spark/bin/spark-submit \
+		--master "$(SPARK_MASTER)" \
+		--driver-memory $(SPARK_DRIVER_MEM) \
+		/opt/spark/work-dir/jobs/iceberg_maintenance.py \
+		--bucket $(BUCKET) \
+		--region $(AWS_REGION) \
+		--catalog-type $(CATALOG_TYPE) \
+		--warehouse-prefix $(WAREHOUSE_PREFIX) \
 		$(EXTRA_ARGS)
 
 stream-up:
 	$(CONTAINER_RT) compose -f streaming/docker-compose.yml up -d
 
 stream-down:
+	$(CONTAINER_RT) compose -f streaming/docker-compose.yml down
+
+stream-reset:
+	@test "$(CONFIRM_RESET)" = "YES" || (echo "REFUSED: pass CONFIRM_RESET=YES to destroy Kafka persistent volumes." >&2; exit 1)
 	$(CONTAINER_RT) compose -f streaming/docker-compose.yml down -v
 
 replay-build:
-	$(CONTAINER_RT) build -t $(REPLAY_IMG) ./streaming
+	$(CONTAINER_RT) build -f ./streaming/Dockerfile -t $(REPLAY_IMG) .
 
 replay-run:
 	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is not set. Define BUCKET in .env or pass BUCKET=..." >&2; exit 1)
@@ -181,16 +207,22 @@ spark-stream:
 		/opt/spark/work-dir/jobs/stream_pageviews.py \
 		--bucket $(BUCKET) \
 		--region $(AWS_REGION) \
+		--catalog-type $(CATALOG_TYPE) \
+		--warehouse-prefix $(WAREHOUSE_PREFIX) \
 		--shuffle-partitions $(SHUFFLE_PARTITIONS) \
 		$(EXTRA_ARGS)
 
 serving-build:
-	$(CONTAINER_RT) build -t $(SERVING_IMG) ./serving
+	$(CONTAINER_RT) build -f ./serving/Dockerfile -t $(SERVING_IMG) .
 
 serving-up:
 	$(CONTAINER_RT) compose -f serving/docker-compose.yml up -d
 
 serving-down:
+	$(CONTAINER_RT) compose -f serving/docker-compose.yml down
+
+serving-reset:
+	@test "$(CONFIRM_RESET)" = "YES" || (echo "REFUSED: pass CONFIRM_RESET=YES to destroy ClickHouse persistent volumes." >&2; exit 1)
 	$(CONTAINER_RT) compose -f serving/docker-compose.yml down -v
 
 serving-load:
@@ -202,8 +234,11 @@ serving-load:
 		python load_clickhouse.py \
 		--bucket $(BUCKET) \
 		--region $(AWS_REGION) \
+		--catalog-type $(CATALOG_TYPE) \
+		--warehouse-prefix $(WAREHOUSE_PREFIX) \
 		--start-date $(START_DATE) \
-		--end-date $(END_DATE)
+		--end-date $(END_DATE) \
+		$(EXTRA_ARGS)
 
 serving-bench:
 	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is required (set in local .env or pass BUCKET=...)" >&2; exit 1)
@@ -260,5 +295,10 @@ spark-verify-stream:
 		/opt/spark/work-dir/jobs/verify_streaming_recovery.py \
 		--bucket $(BUCKET) \
 		--region $(AWS_REGION) \
+		--catalog-type $(CATALOG_TYPE) \
+		--warehouse-prefix $(WAREHOUSE_PREFIX) \
 		--checkpoint-name $(CHECKPOINT_NAME) \
 		$(EXTRA_ARGS)
+
+test:
+	pytest -v tests/

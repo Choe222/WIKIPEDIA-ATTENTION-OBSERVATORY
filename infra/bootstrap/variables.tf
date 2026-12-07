@@ -13,3 +13,9 @@ variable "bucket_name" {
     error_message = "bucket_name must start with 'wiki-obs-' to match the IAM least-privilege policy."
   }
 }
+
+variable "force_destroy" {
+  type        = bool
+  default     = false
+  description = "Must stay false for production buckets so terraform destroy cannot wipe lakehouse data"
+}
