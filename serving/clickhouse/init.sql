@@ -1,5 +1,10 @@
 CREATE DATABASE IF NOT EXISTS wiki_obs;
 
+-- All serving tables use daily PARTITION BY event_date + MergeTree() so the loader
+-- publishes complete validated day snapshots atomically via staging + REPLACE PARTITION
+-- (or DROP PARTITION for legitimately empty days), never relying on non-atomic
+-- DELETE+INSERT or implicit ReplacingMergeTree background deduplication.
+
 CREATE TABLE IF NOT EXISTS wiki_obs.gold_pageviews_daily (
     event_date         Date,
     language           LowCardinality(String),
@@ -12,30 +17,37 @@ CREATE TABLE IF NOT EXISTS wiki_obs.gold_pageviews_daily (
     daily_rank         UInt32,
     computed_at        DateTime64(3, 'UTC')
 )
-ENGINE = ReplacingMergeTree(computed_at)
-PARTITION BY toYYYYMM(event_date)
+ENGINE = MergeTree()
+PARTITION BY event_date
 ORDER BY (language, event_date, daily_rank, page_title);
 
+-- Grain is hourly: (language, event_date, event_hour, page_title).
+-- Explicitly includes event_hour in ORDER BY and excludes mutable z_score from key
+-- so two burst hours on the same day can never collide or be deduplicated.
 CREATE TABLE IF NOT EXISTS wiki_obs.gold_attention_bursts (
-    event_date            Date,
-    event_hour            DateTime('UTC'),
-    language              LowCardinality(String),
-    page_title            String,
-    hourly_views          UInt64,
-    baseline_mean         Float64,
-    baseline_std          Float64,
-    z_score               Float64,
-    growth_ratio          Float64,
-    episode_id            UInt32,
-    burst_duration_hours  UInt16,
-    episode_count         UInt16,
-    attention_type        LowCardinality(String),
-    computed_at           DateTime64(3, 'UTC')
+    event_date               Date,
+    event_hour               DateTime('UTC'),
+    language                 LowCardinality(String),
+    page_title               String,
+    hourly_views             UInt64,
+    baseline_mean            Float64,
+    baseline_std             Float64,
+    baseline_observed_hours  UInt16 DEFAULT 0,
+    z_score                  Float64,
+    growth_ratio             Float64,
+    episode_id               UInt64,
+    burst_duration_hours     UInt16,
+    burst_active_hours       UInt16 DEFAULT 0,
+    episode_count            UInt16,
+    attention_type           LowCardinality(String),
+    computed_at              DateTime64(3, 'UTC')
 )
-ENGINE = ReplacingMergeTree(computed_at)
-PARTITION BY toYYYYMM(event_date)
-ORDER BY (language, attention_type, event_date, z_score, page_title);
+ENGINE = MergeTree()
+PARTITION BY event_date
+ORDER BY (language, attention_type, event_date, event_hour, page_title);
 
+-- Explicitly staged and replaced alongside gold_pageviews_daily in the same
+-- publication protocol (no fragile insert-triggered Materialized View).
 CREATE TABLE IF NOT EXISTS wiki_obs.daily_traffic_summary (
     event_date     Date,
     language       LowCardinality(String),
@@ -44,22 +56,9 @@ CREATE TABLE IF NOT EXISTS wiki_obs.daily_traffic_summary (
     mobile_views   UInt64,
     page_count     UInt64
 )
-ENGINE = SummingMergeTree()
-PARTITION BY toYYYYMM(event_date)
+ENGINE = MergeTree()
+PARTITION BY event_date
 ORDER BY (event_date, language);
-
-CREATE MATERIALIZED VIEW IF NOT EXISTS wiki_obs.mv_daily_traffic_summary
-TO wiki_obs.daily_traffic_summary
-AS
-SELECT
-    event_date,
-    language,
-    sum(total_views) AS total_views,
-    sum(desktop_views) AS desktop_views,
-    sum(mobile_views) AS mobile_views,
-    count() AS page_count
-FROM wiki_obs.gold_pageviews_daily
-GROUP BY event_date, language;
 
 CREATE TABLE IF NOT EXISTS wiki_obs.gold_hourly_traffic_summary (
     event_date     Date,
@@ -71,8 +70,8 @@ CREATE TABLE IF NOT EXISTS wiki_obs.gold_hourly_traffic_summary (
     page_count     UInt64,
     computed_at    DateTime64(3, 'UTC')
 )
-ENGINE = ReplacingMergeTree(computed_at)
-PARTITION BY toYYYYMM(event_date)
+ENGINE = MergeTree()
+PARTITION BY event_date
 ORDER BY (event_date, language, event_hour);
 
 CREATE TABLE IF NOT EXISTS wiki_obs.gold_pageviews_hourly_top (
@@ -86,6 +85,18 @@ CREATE TABLE IF NOT EXISTS wiki_obs.gold_pageviews_hourly_top (
     hourly_rank    UInt32,
     computed_at    DateTime64(3, 'UTC')
 )
-ENGINE = ReplacingMergeTree(computed_at)
-PARTITION BY toYYYYMM(event_date)
+ENGINE = MergeTree()
+PARTITION BY event_date
 ORDER BY (language, event_date, event_hour, hourly_rank, page_title);
+
+-- Audit & cache-invalidation log recording committed cross-table publication runs.
+CREATE TABLE IF NOT EXISTS wiki_obs.publication_log (
+    run_id          String,
+    published_at    DateTime64(3, 'UTC'),
+    start_date      Date,
+    end_date        Date,
+    status          LowCardinality(String),
+    snapshots_json  String
+)
+ENGINE = MergeTree()
+ORDER BY (published_at, run_id);

@@ -7,53 +7,226 @@ import streamlit as st
 
 st.set_page_config(page_title="Wikipedia Attention Observatory", layout="wide")
 
+CH_HOST = os.getenv("CH_HOST", "clickhouse")
+CH_PORT = int(os.getenv("CH_PORT", "8123"))
+CH_USER = os.getenv("CH_USER", "wiki_obs")
+CH_PASSWORD = os.getenv("CH_PASSWORD", "")
+CH_DB = os.getenv("CH_DB", "wiki_obs")
 
-@st.cache_resource
-def get_client():
+
+def _new_client():
+    """Create a short-lived ClickHouse HTTP client safe for concurrent Streamlit sessions."""
     return clickhouse_connect.get_client(
-        host=os.getenv("CH_HOST", "clickhouse"),
-        port=int(os.getenv("CH_PORT", "8123")),
-        username=os.getenv("CH_USER", "wiki_obs"),
-        database="wiki_obs",
+        host=CH_HOST,
+        port=CH_PORT,
+        username=CH_USER,
+        password=CH_PASSWORD,
+        database=CH_DB,
     )
 
 
-client = get_client()
-st.title("Wikipedia Attention Observatory")
+def _query_df(sql: str, parameters: dict | None = None) -> pd.DataFrame:
+    client = _new_client()
+    try:
+        return client.query_df(sql, parameters=parameters or {})
+    finally:
+        client.close()
 
-dates_df = client.query_df(
-    "SELECT DISTINCT event_date FROM wiki_obs.daily_traffic_summary ORDER BY event_date DESC"
-)
-if dates_df.empty:
+
+@st.cache_data(ttl=30)
+def get_publish_version() -> str:
+    """Return latest committed publication run_id for automatic query-cache invalidation."""
+    try:
+        df = _query_df(
+            f"""
+            SELECT run_id
+            FROM {CH_DB}.publication_log
+            WHERE status = 'COMMITTED'
+            ORDER BY published_at DESC
+            LIMIT 1
+            """
+        )
+        if not df.empty:
+            return str(df.iloc[0]["run_id"])
+    except Exception:
+        pass
+    return "unversioned"
+
+
+@st.cache_data(ttl=300)
+def load_available_dates(publish_version: str) -> list[str]:
+    _ = publish_version
+    df = _query_df(
+        f"""
+        SELECT DISTINCT event_date
+        FROM {CH_DB}.daily_traffic_summary
+        ORDER BY event_date DESC
+        """
+    )
+    if df.empty:
+        return []
+    return pd.to_datetime(df["event_date"]).dt.strftime("%Y-%m-%d").tolist()
+
+
+@st.cache_data(ttl=300)
+def load_daily_summary(publish_version: str, selected_date: str, window_days: int) -> pd.DataFrame:
+    _ = publish_version
+    return _query_df(
+        f"""
+        SELECT
+            event_date,
+            language,
+            sum(total_views) AS total_views,
+            sum(desktop_views) AS desktop_views,
+            sum(mobile_views) AS mobile_views,
+            sum(page_count) AS page_count
+        FROM {CH_DB}.daily_traffic_summary
+        WHERE event_date BETWEEN dateSub(DAY, %(window_days)s, toDate(%(selected_date)s))
+                             AND toDate(%(selected_date)s)
+        GROUP BY event_date, language
+        ORDER BY event_date ASC, language ASC
+        """,
+        parameters={"selected_date": selected_date, "window_days": window_days},
+    )
+
+
+@st.cache_data(ttl=300)
+def load_hourly_summary(publish_version: str, selected_date: str) -> pd.DataFrame:
+    _ = publish_version
+    return _query_df(
+        f"""
+        SELECT event_hour, language, total_views, desktop_views, mobile_views, page_count
+        FROM {CH_DB}.gold_hourly_traffic_summary
+        WHERE event_date = toDate(%(selected_date)s)
+        ORDER BY event_hour ASC, language ASC
+        """,
+        parameters={"selected_date": selected_date},
+    )
+
+
+@st.cache_data(ttl=300)
+def load_top_pages(publish_version: str, selected_lang: str, selected_date: str, top_n: int) -> pd.DataFrame:
+    _ = publish_version
+    return _query_df(
+        f"""
+        SELECT daily_rank, page_title, total_views, desktop_views, mobile_views, peak_hourly_views
+        FROM {CH_DB}.gold_pageviews_daily
+        WHERE language = %(lang)s AND event_date = toDate(%(selected_date)s)
+        ORDER BY daily_rank ASC
+        LIMIT %(top_n)s
+        """,
+        parameters={"lang": selected_lang, "selected_date": selected_date, "top_n": int(top_n)},
+    )
+
+
+@st.cache_data(ttl=300)
+def load_long_tail(publish_version: str, selected_lang: str, selected_date: str) -> pd.DataFrame:
+    _ = publish_version
+    return _query_df(
+        f"""
+        SELECT
+            multiIf(
+                total_views < 10, '1-9',
+                total_views < 100, '10-99',
+                total_views < 1000, '100-999',
+                total_views < 10000, '1k-10k',
+                '10k+'
+            ) AS view_bucket,
+            count() AS page_count,
+            sum(total_views) AS bucket_views
+        FROM {CH_DB}.gold_pageviews_daily
+        WHERE language = %(lang)s AND event_date = toDate(%(selected_date)s)
+        GROUP BY view_bucket
+        """,
+        parameters={"lang": selected_lang, "selected_date": selected_date},
+    )
+
+
+@st.cache_data(ttl=300)
+def load_available_hours(publish_version: str, selected_lang: str, selected_date: str) -> list[str]:
+    _ = publish_version
+    df = _query_df(
+        f"""
+        SELECT DISTINCT event_hour
+        FROM {CH_DB}.gold_pageviews_hourly_top
+        WHERE language = %(lang)s AND event_date = toDate(%(selected_date)s)
+        ORDER BY event_hour ASC
+        """,
+        parameters={"lang": selected_lang, "selected_date": selected_date},
+    )
+    if df.empty:
+        return []
+    return pd.to_datetime(df["event_hour"]).dt.strftime("%Y-%m-%d %H:%M:%S").tolist()
+
+
+@st.cache_data(ttl=300)
+def load_hourly_top(
+    publish_version: str, selected_lang: str, selected_date: str, selected_hour: str, top_n: int
+) -> pd.DataFrame:
+    _ = publish_version
+    return _query_df(
+        f"""
+        SELECT hourly_rank, page_title, hourly_views, desktop_views, mobile_views
+        FROM {CH_DB}.gold_pageviews_hourly_top
+        WHERE language = %(lang)s
+          AND event_date = toDate(%(selected_date)s)
+          AND event_hour = parseDateTimeBestEffort(%(selected_hour)s, 'UTC')
+        ORDER BY hourly_rank ASC
+        LIMIT %(top_n)s
+        """,
+        parameters={
+            "lang": selected_lang,
+            "selected_date": selected_date,
+            "selected_hour": selected_hour,
+            "top_n": int(top_n),
+        },
+    )
+
+
+@st.cache_data(ttl=300)
+def load_attention_bursts(publish_version: str, selected_lang: str, selected_date: str) -> pd.DataFrame:
+    _ = publish_version
+    return _query_df(
+        f"""
+        SELECT
+            event_hour,
+            page_title,
+            hourly_views,
+            round(baseline_mean, 1) AS baseline_mean,
+            round(z_score, 2) AS z_score,
+            round(growth_ratio, 2) AS growth_ratio,
+            burst_duration_hours,
+            burst_active_hours,
+            episode_count,
+            attention_type
+        FROM {CH_DB}.gold_attention_bursts
+        WHERE language = %(lang)s AND event_date = toDate(%(selected_date)s)
+        ORDER BY z_score DESC, event_hour DESC
+        LIMIT 100
+        """,
+        parameters={"lang": selected_lang, "selected_date": selected_date},
+    )
+
+
+publish_version = get_publish_version()
+st.title("Wikipedia Attention Observatory")
+st.caption(f"Published version: `{publish_version}`")
+
+available_dates = load_available_dates(publish_version)
+if not available_dates:
     st.warning("No data loaded in ClickHouse yet. Run `make serving-load` first.")
     st.stop()
-
-available_dates = (
-    pd.to_datetime(dates_df["event_date"]).dt.strftime("%Y-%m-%d").tolist()
-)
 
 with st.sidebar:
     st.header("Filters")
     selected_date = st.selectbox("UTC Date", available_dates, index=0)
     selected_lang = st.selectbox("Language Edition", ["en", "vi"], index=0)
     top_n = st.slider("Top N Pages", min_value=5, max_value=50, value=20)
+    history_window = st.selectbox("Trend Window (Days)", [14, 30, 90, 365], index=1)
 
-# Section 1: Cross-language traffic overview (from Materialized View)
-st.subheader("1. Cross-Language Traffic Overview (Materialized View)")
-summary_df = client.query_df(
-    f"""
-    SELECT
-        event_date,
-        language,
-        sum(total_views) AS total_views,
-        sum(desktop_views) AS desktop_views,
-        sum(mobile_views) AS mobile_views,
-        sum(page_count) AS page_count
-    FROM wiki_obs.daily_traffic_summary
-    GROUP BY event_date, language
-    ORDER BY event_date ASC, language ASC
-    """
-)
+# Section 1: Cross-language traffic overview (explicitly staged summary table)
+st.subheader("1. Cross-Language Traffic Overview")
+summary_df = load_daily_summary(publish_version, selected_date, history_window)
 today_summary = summary_df[
     pd.to_datetime(summary_df["event_date"]).dt.strftime("%Y-%m-%d") == selected_date
 ]
@@ -75,7 +248,7 @@ if len(summary_df["event_date"].unique()) > 1:
             y="total_views",
             color="language",
             markers=True,
-            title="Daily Total Views by Language",
+            title=f"Daily Total Views by Language (Last {history_window} Days)",
         )
         st.plotly_chart(fig_trend, use_container_width=True)
     with dow_col:
@@ -103,14 +276,7 @@ if len(summary_df["event_date"].unique()) > 1:
 
 # Hourly Traffic Pattern for selected date
 st.subheader(f"1b. Hourly Traffic Pattern ({selected_date})")
-hourly_summary_df = client.query_df(
-    f"""
-    SELECT event_hour, language, total_views, desktop_views, mobile_views, page_count
-    FROM wiki_obs.gold_hourly_traffic_summary
-    WHERE event_date = '{selected_date}'
-    ORDER BY event_hour ASC, language ASC
-    """
-)
+hourly_summary_df = load_hourly_summary(publish_version, selected_date)
 if hourly_summary_df.empty:
     st.info("No hourly traffic summary loaded for this date.")
 else:
@@ -129,15 +295,7 @@ col_left, col_right = st.columns(2)
 
 with col_left:
     st.subheader(f"2. Top {top_n} Pages ({selected_lang.upper()} — {selected_date})")
-    top_df = client.query_df(
-        f"""
-        SELECT daily_rank, page_title, total_views, desktop_views, mobile_views, peak_hourly_views
-        FROM wiki_obs.gold_pageviews_daily
-        WHERE language = '{selected_lang}' AND event_date = '{selected_date}'
-        ORDER BY daily_rank ASC
-        LIMIT {top_n}
-        """
-    )
+    top_df = load_top_pages(publish_version, selected_lang, selected_date, top_n)
     fig_top = px.bar(
         top_df.sort_values("total_views", ascending=True),
         x="total_views",
@@ -149,23 +307,7 @@ with col_left:
 
 with col_right:
     st.subheader(f"3. Long-Tail Distribution ({selected_lang.upper()} — {selected_date})")
-    tail_df = client.query_df(
-        f"""
-        SELECT
-            multiIf(
-                total_views < 10, '1-9',
-                total_views < 100, '10-99',
-                total_views < 1000, '100-999',
-                total_views < 10000, '1k-10k',
-                '10k+'
-            ) AS view_bucket,
-            count() AS page_count,
-            sum(total_views) AS bucket_views
-        FROM wiki_obs.gold_pageviews_daily
-        WHERE language = '{selected_lang}' AND event_date = '{selected_date}'
-        GROUP BY view_bucket
-        """
-    )
+    tail_df = load_long_tail(publish_version, selected_lang, selected_date)
     bucket_order = ["1-9", "10-99", "100-999", "1k-10k", "10k+"]
     tail_df["view_bucket"] = pd.Categorical(
         tail_df["view_bucket"], categories=bucket_order, ordered=True
@@ -182,31 +324,13 @@ with col_right:
 
 # Section 2b: Top Pages by Hour
 st.subheader(f"3b. Top {top_n} Pages by Hour ({selected_lang.upper()} — {selected_date})")
-hours_df = client.query_df(
-    f"""
-    SELECT DISTINCT event_hour
-    FROM wiki_obs.gold_pageviews_hourly_top
-    WHERE language = '{selected_lang}' AND event_date = '{selected_date}'
-    ORDER BY event_hour ASC
-    """
-)
-if hours_df.empty:
+available_hours = load_available_hours(publish_version, selected_lang, selected_date)
+if not available_hours:
     st.info("No hourly top pages loaded for this date and language.")
 else:
-    available_hours = (
-        pd.to_datetime(hours_df["event_hour"]).dt.strftime("%Y-%m-%d %H:%M:%S").tolist()
-    )
     selected_hour = st.selectbox("UTC Hour", available_hours, index=0)
-    hourly_top_df = client.query_df(
-        f"""
-        SELECT hourly_rank, page_title, hourly_views, desktop_views, mobile_views
-        FROM wiki_obs.gold_pageviews_hourly_top
-        WHERE language = '{selected_lang}'
-          AND event_date = '{selected_date}'
-          AND event_hour = '{selected_hour}'
-        ORDER BY hourly_rank ASC
-        LIMIT {top_n}
-        """
+    hourly_top_df = load_hourly_top(
+        publish_version, selected_lang, selected_date, selected_hour, top_n
     )
     fig_hourly_top = px.bar(
         hourly_top_df.sort_values("hourly_views", ascending=True),
@@ -219,24 +343,7 @@ else:
 
 # Section 3: Attention Bursts & Classification
 st.subheader(f"4. Attention Bursts & Classification ({selected_lang.upper()} — {selected_date})")
-bursts_df = client.query_df(
-    f"""
-    SELECT
-        event_hour,
-        page_title,
-        hourly_views,
-        round(baseline_mean, 1) AS baseline_mean,
-        round(z_score, 2) AS z_score,
-        round(growth_ratio, 2) AS growth_ratio,
-        burst_duration_hours,
-        episode_count,
-        attention_type
-    FROM wiki_obs.gold_attention_bursts
-    WHERE language = '{selected_lang}' AND event_date = '{selected_date}'
-    ORDER BY z_score DESC
-    LIMIT 100
-    """
-)
+bursts_df = load_attention_bursts(publish_version, selected_lang, selected_date)
 if bursts_df.empty:
     st.info("No bursts detected for this date and language under current thresholds.")
 else:
