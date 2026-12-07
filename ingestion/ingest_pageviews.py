@@ -1,13 +1,17 @@
+from __future__ import annotations
+
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import gzip
+import json
 import logging
+from pathlib import Path
 import sys
 import tempfile
 import threading
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Iterator
+from typing import Any, Iterator
 
 import boto3
 from botocore.exceptions import ClientError
@@ -16,7 +20,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 WIKIMEDIA_BASE_URL = "https://dumps.wikimedia.org/other/pageviews"
-USER_AGENT = "wikipedia-attention-observation/0.1 (data-engineering-study; contact: local-dev)"
+USER_AGENT = "wikipedia-attention-observation/0.2 (data-engineering-study; contact: local-dev)"
 SPOOL_MAX_BYTES = 32 * 1024 * 1024  # 32 MB RAM buffer before spilling to /tmp
 
 _thread_local = threading.local()
@@ -27,6 +31,11 @@ logging.basicConfig(
     stream=sys.stdout,
 )
 logger = logging.getLogger(__name__)
+
+
+def canonical_domains_str(target_domains: set[bytes]) -> str:
+    """Return canonical sorted comma-separated domain list for S3 metadata comparison."""
+    return ",".join(sorted(d.decode("utf-8") for d in target_domains))
 
 
 def build_wikimedia_url(ts: datetime) -> str:
@@ -70,7 +79,7 @@ def create_http_session() -> requests.Session:
     return session
 
 
-def get_thread_clients(region: str) -> tuple[requests.Session, object]:
+def get_thread_clients(region: str) -> tuple[requests.Session, Any]:
     """Return thread-local HTTP session and S3 client for safe concurrent ingestion."""
     if not hasattr(_thread_local, "http_session"):
         _thread_local.http_session = create_http_session()
@@ -79,16 +88,24 @@ def get_thread_clients(region: str) -> tuple[requests.Session, object]:
     return _thread_local.http_session, _thread_local.s3_client
 
 
-def object_exists(s3_client, bucket: str, key: str) -> bool:
-    """Return True if the S3 object already exists; raise on non-404 errors."""
+def inspect_existing_object(s3_client, bucket: str, key: str) -> dict[str, str] | None:
+    """Return S3 user metadata dict if object exists, None on 404, raise on other errors."""
     try:
-        s3_client.head_object(Bucket=bucket, Key=key)
-        return True
+        resp = s3_client.head_object(Bucket=bucket, Key=key)
+        raw_meta = resp.get("Metadata") or {}
+        return {k.lower(): str(v) for k, v in raw_meta.items()}
     except ClientError as exc:
         status_code = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
-        if status_code == 404:
-            return False
+        err_code = str(exc.response.get("Error", {}).get("Code", ""))
+        if status_code == 404 or err_code in ("404", "NoSuchKey", "NotFound"):
+            return None
         raise
+
+
+def object_exists(s3_client, bucket: str, key: str) -> bool:
+    """Backward-compatible existence helper."""
+    return inspect_existing_object(s3_client, bucket, key) is not None
+
 
 def ingest_hour(
     session: requests.Session,
@@ -97,18 +114,78 @@ def ingest_hour(
     ts: datetime,
     target_domains: set[bytes],
     dry_run: bool = False,
-) -> str:
-    """Stream, filter by target domains, re-compress, and upload one hourly dump to S3."""
-    url = build_wikimedia_url(ts)
-    key = build_s3_key(ts)
+    overwrite_on_domain_mismatch: bool = False,
+    prefix: str = "raw/pageviews",
+) -> dict[str, Any]:
+    """Stream, filter by target domains, re-compress, and upload one hourly dump to S3.
 
-    if object_exists(s3_client, bucket, key):
-        logger.info("SKIP already exists: s3://%s/%s", bucket, key)
-        return "skipped"
+    Verifies existing S3 object domain metadata before skipping so changing `--domains`
+    never silently reuses an incompatible raw object.
+    """
+    url = build_wikimedia_url(ts)
+    key = build_s3_key(ts, prefix=prefix)
+    utc_hour = ts.strftime("%Y-%m-%dT%H:00:00Z")
+    requested_domains = canonical_domains_str(target_domains)
+
+    existing_meta = inspect_existing_object(s3_client, bucket, key)
+    if existing_meta is not None:
+        existing_domains = ",".join(
+            sorted(d.strip() for d in existing_meta.get("domains", "").split(",") if d.strip())
+        )
+        if existing_domains and existing_domains != requested_domains:
+            if not overwrite_on_domain_mismatch:
+                logger.error(
+                    "DOMAIN MISMATCH s3://%s/%s existing_domains=%s requested_domains=%s "
+                    "(pass --overwrite-on-domain-mismatch to re-ingest)",
+                    bucket,
+                    key,
+                    existing_domains,
+                    requested_domains,
+                )
+                return {
+                    "utc_hour": utc_hour,
+                    "s3_key": key,
+                    "status": "domain_mismatch",
+                    "requested_domains": requested_domains,
+                    "existing_domains": existing_domains,
+                    "total_rows": 0,
+                    "kept_rows": 0,
+                }
+            logger.warning(
+                "RE-INGEST on domain mismatch s3://%s/%s (%s -> %s)",
+                bucket,
+                key,
+                existing_domains,
+                requested_domains,
+            )
+        else:
+            if not existing_domains:
+                logger.warning(
+                    "SKIP legacy object without domains metadata: s3://%s/%s", bucket, key
+                )
+            else:
+                logger.info("SKIP already exists (domains=%s): s3://%s/%s", existing_domains, bucket, key)
+            return {
+                "utc_hour": utc_hour,
+                "s3_key": key,
+                "status": "skipped",
+                "requested_domains": requested_domains,
+                "existing_domains": existing_domains or None,
+                "total_rows": int(existing_meta.get("total_rows", 0)),
+                "kept_rows": int(existing_meta.get("kept_rows", 0)),
+            }
 
     if dry_run:
         logger.info("DRY-RUN would ingest %s -> s3://%s/%s", url, bucket, key)
-        return "dry_run"
+        return {
+            "utc_hour": utc_hour,
+            "s3_key": key,
+            "status": "dry_run",
+            "requested_domains": requested_domains,
+            "existing_domains": None,
+            "total_rows": 0,
+            "kept_rows": 0,
+        }
 
     logger.info("START streaming %s -> s3://%s/%s", url, bucket, key)
     started_at = time.monotonic()
@@ -118,7 +195,15 @@ def ingest_hour(
     with session.get(url, stream=True, timeout=(10, 120)) as response:
         if response.status_code == 404:
             logger.warning("MISSING upstream dump (404): %s", url)
-            return "missing"
+            return {
+                "utc_hour": utc_hour,
+                "s3_key": key,
+                "status": "missing",
+                "requested_domains": requested_domains,
+                "existing_domains": None,
+                "total_rows": 0,
+                "kept_rows": 0,
+            }
         response.raise_for_status()
         response.raw.decode_content = False
 
@@ -143,8 +228,8 @@ def ingest_hour(
                     "ContentType": "application/gzip",
                     "Metadata": {
                         "source_url": url,
-                        "utc_hour": ts.strftime("%Y-%m-%dT%H:00:00Z"),
-                        "domains": ",".join(sorted(d.decode("utf-8") for d in target_domains)),
+                        "utc_hour": utc_hour,
+                        "domains": requested_domains,
                         "total_rows": str(total_rows),
                         "kept_rows": str(kept_rows),
                     },
@@ -160,7 +245,43 @@ def ingest_hour(
         total_rows,
         elapsed,
     )
-    return "uploaded"
+    return {
+        "utc_hour": utc_hour,
+        "s3_key": key,
+        "status": "uploaded",
+        "requested_domains": requested_domains,
+        "existing_domains": requested_domains,
+        "total_rows": total_rows,
+        "kept_rows": kept_rows,
+    }
+
+
+def write_manifest(
+    manifest: dict[str, Any],
+    manifest_out: str | None = None,
+    s3_client=None,
+    bucket: str | None = None,
+    manifest_s3_prefix: str | None = None,
+) -> None:
+    """Persist structured ingestion coverage manifest locally and/or to S3."""
+    payload = json.dumps(manifest, indent=2, sort_keys=True).encode("utf-8")
+    if manifest_out:
+        out_path = Path(manifest_out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(payload)
+        logger.info("Wrote local ingestion manifest: %s", out_path)
+
+    if s3_client is not None and bucket and manifest_s3_prefix:
+        prefix = manifest_s3_prefix.strip("/")
+        key = f"{prefix}/{manifest['run_id']}.json"
+        s3_client.put_object(
+            Bucket=bucket,
+            Key=key,
+            Body=payload,
+            ContentType="application/json",
+        )
+        logger.info("Wrote S3 ingestion manifest: s3://%s/%s", bucket, key)
+
 
 def parse_utc_hour(value: str) -> datetime:
     """Parse an ISO hour string (YYYY-MM-DDTHH) into a timezone-aware UTC datetime."""
@@ -173,7 +294,7 @@ def parse_utc_hour(value: str) -> datetime:
     return dt.replace(tzinfo=timezone.utc)
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Stream and filter Wikimedia hourly pageview dumps into S3 raw layer."
     )
@@ -194,11 +315,36 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--sleep-seconds", type=float, default=0.5, help="Per-worker delay between uploads")
     parser.add_argument("--dry-run", action="store_true", help="Plan actions without uploading")
-    return parser.parse_args()
+    parser.add_argument(
+        "--overwrite-on-domain-mismatch",
+        action="store_true",
+        help="Re-ingest raw objects whose existing S3 domains metadata differs from --domains",
+    )
+    parser.add_argument(
+        "--allow-missing",
+        action="store_true",
+        help="Return exit code 0 even if upstream 404 hours are missing (marks coverage as partial)",
+    )
+    parser.add_argument(
+        "--run-id",
+        default="",
+        help="Optional run identifier for manifest tracking (default: ingest-<UTC timestamp>)",
+    )
+    parser.add_argument(
+        "--manifest-s3-prefix",
+        default="manifests/ingestion",
+        help="S3 prefix for hourly ingestion coverage manifests (pass empty string to disable)",
+    )
+    parser.add_argument(
+        "--manifest-out",
+        default="",
+        help="Optional local JSON file path for writing the ingestion manifest",
+    )
+    return parser.parse_args(argv)
 
 
-def main() -> int:
-    args = parse_args()
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
     if args.end < args.start:
         logger.error("--end must be greater than or equal to --start")
         return 2
@@ -211,31 +357,99 @@ def main() -> int:
         logger.error("--domains must contain at least one domain code")
         return 2
 
+    run_id = args.run_id or f"ingest-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+    started_at = datetime.now(timezone.utc).isoformat()
     hours = list(iter_hours(args.start, args.end))
-    logger.info("Scheduled %d UTC hour(s) with %d worker(s)", len(hours), args.workers)
+    logger.info("Scheduled %d UTC hour(s) with %d worker(s) run_id=%s", len(hours), args.workers, run_id)
 
-    def _run_one(ts: datetime) -> str:
+    def _run_one(ts: datetime) -> dict[str, Any]:
         session, s3_client = get_thread_clients(args.region)
-        status = ingest_hour(
-            session=session,
-            s3_client=s3_client,
-            bucket=args.bucket,
-            ts=ts,
-            target_domains=target_domains,
-            dry_run=args.dry_run,
-        )
-        if status == "uploaded" and args.sleep_seconds > 0:
+        try:
+            result = ingest_hour(
+                session=session,
+                s3_client=s3_client,
+                bucket=args.bucket,
+                ts=ts,
+                target_domains=target_domains,
+                dry_run=args.dry_run,
+                overwrite_on_domain_mismatch=args.overwrite_on_domain_mismatch,
+            )
+        except Exception as exc:
+            logger.exception("FAILED ingesting %s: %s", ts.isoformat(), exc)
+            return {
+                "utc_hour": ts.strftime("%Y-%m-%dT%H:00:00Z"),
+                "s3_key": build_s3_key(ts),
+                "status": "failed",
+                "requested_domains": canonical_domains_str(target_domains),
+                "existing_domains": None,
+                "total_rows": 0,
+                "kept_rows": 0,
+                "error": str(exc),
+            }
+        if result["status"] == "uploaded" and args.sleep_seconds > 0:
             time.sleep(args.sleep_seconds)
-        return status
+        return result
 
-    counts = {"uploaded": 0, "skipped": 0, "missing": 0, "dry_run": 0}
+    counts = {
+        "uploaded": 0,
+        "skipped": 0,
+        "missing": 0,
+        "domain_mismatch": 0,
+        "failed": 0,
+        "dry_run": 0,
+    }
+    hour_results: list[dict[str, Any]] = []
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
         futures = {pool.submit(_run_one, ts): ts for ts in hours}
         for future in as_completed(futures):
-            status = future.result()
-            counts[status] += 1
+            result = future.result()
+            counts[result["status"]] += 1
+            hour_results.append(result)
 
-    logger.info("SUMMARY %s", counts)
+    hour_results.sort(key=lambda r: r["utc_hour"])
+    is_complete = (
+        counts["missing"] == 0
+        and counts["failed"] == 0
+        and counts["domain_mismatch"] == 0
+    )
+    manifest = {
+        "run_id": run_id,
+        "started_at": started_at,
+        "completed_at": datetime.now(timezone.utc).isoformat(),
+        "bucket": args.bucket,
+        "start_hour": args.start.strftime("%Y-%m-%dT%H:00:00Z"),
+        "end_hour": args.end.strftime("%Y-%m-%dT%H:00:00Z"),
+        "domains": canonical_domains_str(target_domains),
+        "expected_hours": len(hours),
+        "coverage_status": "complete" if is_complete else "partial",
+        "counts": counts,
+        "hours": hour_results,
+    }
+
+    s3_for_manifest = None
+    if not args.dry_run and args.manifest_s3_prefix:
+        _, s3_for_manifest = get_thread_clients(args.region)
+
+    if args.manifest_out or s3_for_manifest is not None:
+        write_manifest(
+            manifest=manifest,
+            manifest_out=args.manifest_out or None,
+            s3_client=s3_for_manifest,
+            bucket=args.bucket,
+            manifest_s3_prefix=args.manifest_s3_prefix or None,
+        )
+
+    logger.info("SUMMARY coverage=%s %s", manifest["coverage_status"], counts)
+
+    if counts["failed"] > 0 or counts["domain_mismatch"] > 0:
+        return 1
+    if counts["missing"] > 0 and not args.allow_missing:
+        logger.error(
+            "INCOMPLETE COVERAGE: %d/%d hour(s) missing upstream (pass --allow-missing to override)",
+            counts["missing"],
+            len(hours),
+        )
+        return 3
     return 0
 
 
