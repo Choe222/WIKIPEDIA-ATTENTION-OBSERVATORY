@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import ast
 from datetime import datetime, timezone
 import gzip
 import importlib
 import io
+import logging
+from pathlib import Path
 import sys
 import types
+from unittest.mock import patch
 
 import pytest
 
@@ -35,6 +39,38 @@ def _import_recovery_evaluator():
         sys.modules["pyspark.sql"] = fake_sql
     mod = importlib.import_module("processing.spark.jobs.verify_streaming_recovery")
     return mod.evaluate_recovery_assertions
+
+
+def _import_stream_pageviews():
+    """Import processing.spark.jobs.stream_pageviews with lightweight PySpark stubs if absent."""
+    try:
+        return importlib.import_module("processing.spark.jobs.stream_pageviews")
+    except (ImportError, AttributeError):
+        pass
+
+    fake_pyspark = sys.modules.setdefault("pyspark", types.ModuleType("pyspark"))
+    fake_sql = sys.modules.setdefault("pyspark.sql", types.ModuleType("pyspark.sql"))
+    fake_sql.DataFrame = object
+    fake_sql.SparkSession = object
+    fake_sql.functions = getattr(fake_sql, "functions", types.SimpleNamespace())
+    fake_sql.types = getattr(
+        fake_sql,
+        "types",
+        types.SimpleNamespace(
+            StructType=lambda fields: fields,
+            StructField=lambda *a, **kw: (a, kw),
+            StringType=lambda: "string",
+            LongType=lambda: "long",
+        ),
+    )
+    fake_pyspark.sql = fake_sql
+    fake_streaming = sys.modules.setdefault(
+        "pyspark.sql.streaming", types.ModuleType("pyspark.sql.streaming")
+    )
+    fake_streaming.StreamingQueryListener = object
+    fake_sql.streaming = fake_streaming
+    sys.modules.pop("processing.spark.jobs.stream_pageviews", None)
+    return importlib.import_module("processing.spark.jobs.stream_pageviews")
 
 
 def test_shared_normalization_contract_parity():
@@ -119,15 +155,20 @@ class _FakeKafkaProducer:
         return self.flush_remaining
 
 
-def test_replay_producer_verifies_delivery_and_fails_on_broker_or_flush_error():
+def test_replay_producer_verifies_delivery_and_fails_on_broker_or_flush_error(caplog):
     rp = _import_replay_producer()
     ts = datetime(2026, 11, 16, 16, tzinfo=timezone.utc)
     s3 = _FakeS3Gz("en Page_A 10 0\nen.m Page_B 20 0\n")
 
-    # Happy path: all delivered and flush returns 0
+    # Happy path: all delivered and flush returns 0, emits REPLAY GROUND_TRUTH
     ok_prod = _FakeKafkaProducer()
-    stats = rp.replay_hour(s3, ok_prod, "bkt", "topic", ts, rate_limit=0, max_events=0)
+    with caplog.at_level(logging.INFO):
+        stats = rp.replay_hour(s3, ok_prod, "bkt", "topic", ts, rate_limit=0, max_events=0)
     assert stats == {"enqueued": 2, "delivered": 2, "failed": 0, "pending_after_flush": 0}
+    assert any(
+        "REPLAY GROUND_TRUTH hour=2026-11-16T16:00:00Z distinct_keys=2 total_views=30" in rec.message
+        for rec in caplog.records
+    )
 
     # Broker callback error -> MUST raise RuntimeError
     err_prod = _FakeKafkaProducer(fail_on=1)
@@ -193,3 +234,197 @@ def test_verify_streaming_recovery_fails_on_drop_or_double_count():
         expected_total_views=577340,
     )
     assert any("offsets != commits" in f for f in failures_ckpt)
+
+
+class _Expr:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def alias(self, _alias: str):
+        return self
+
+    def cast(self, _dtype: str):
+        return self
+
+    def isNotNull(self):
+        return self
+
+    def __gt__(self, _other):
+        return self
+
+    def __eq__(self, _other):
+        return self
+
+    def __ge__(self, _other):
+        return self
+
+    def __and__(self, _other):
+        return self
+
+
+class _FakeDedupStreamDF:
+    def __init__(self, calls: list[tuple[str, object]]) -> None:
+        self.calls = calls
+
+    def select(self, *args):
+        self.calls.append(("select", args))
+        return self
+
+    def withColumn(self, col_name: str, _expr):
+        self.calls.append(("withColumn", col_name))
+        return self
+
+    def filter(self, _cond):
+        self.calls.append(("filter", None))
+        return self
+
+    def withWatermark(self, col_name: str, delay: str):
+        self.calls.append(("withWatermark", (col_name, delay)))
+        return self
+
+    def dropDuplicatesWithinWatermark(self, subset):
+        self.calls.append(("dropDuplicatesWithinWatermark", list(subset)))
+        return self
+
+
+def test_stream_pageviews_spark35_dedup_contract():
+    sp = _import_stream_pageviews()
+
+    fake_f = types.SimpleNamespace(
+        col=lambda name: _Expr(name),
+        from_json=lambda c, _s: c,
+        to_timestamp=lambda c: _Expr(c),
+        coalesce=lambda *args: _Expr("coalesce"),
+        concat_ws=lambda *args: _Expr("concat_ws"),
+    )
+    fake_t = types.SimpleNamespace(
+        StructType=lambda fields: fields,
+        StructField=lambda *a, **kw: (a, kw),
+        StringType=lambda: "string",
+        LongType=lambda: "long",
+    )
+
+    calls: list[tuple[str, object]] = []
+    raw_df = _FakeDedupStreamDF(calls)
+    with patch.object(sp, "F", fake_f), patch.object(sp, "T", fake_t):
+        sp.build_deduped_stream(raw_df, watermark_hours=2)
+
+    dedup_calls = [arg for op, arg in calls if op == "dropDuplicatesWithinWatermark"]
+    assert dedup_calls == [["dedup_key"]]
+    assert "event_hour" not in dedup_calls[0]
+    assert not any(op == "groupBy" for op, _ in calls)
+
+    src_path = Path(__file__).resolve().parents[1] / "processing/spark/jobs/stream_pageviews.py"
+    source = src_path.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    output_modes = [
+        node.args[0].value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "outputMode"
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+    ]
+    assert output_modes == ["append"]
+
+
+class _FakeTableCheckDF:
+    def __init__(self, empty: bool) -> None:
+        self._empty = empty
+
+    def filter(self, _cond):
+        return self
+
+    def limit(self, _n: int):
+        return self
+
+    def isEmpty(self) -> bool:
+        return self._empty
+
+
+class _FakeSparkForUpsert:
+    def __init__(self, already_committed: bool) -> None:
+        self.already_committed = already_committed
+        self.sql_calls: list[str] = []
+
+    def table(self, _name: str):
+        return _FakeTableCheckDF(empty=not self.already_committed)
+
+    def sql(self, query: str):
+        self.sql_calls.append(" ".join(query.split()))
+
+
+class _FakeBatchDF:
+    def __init__(self, row_count: int, spark_session: _FakeSparkForUpsert) -> None:
+        self.row_count = row_count
+        self.sparkSession = spark_session
+        self.persisted = False
+        self.unpersisted = False
+        self.counted = False
+        self.temp_views: list[str] = []
+
+    def groupBy(self, *_cols):
+        return self
+
+    def agg(self, *_exprs):
+        return self
+
+    def persist(self):
+        self.persisted = True
+        return self
+
+    def unpersist(self):
+        self.unpersisted = True
+
+    def count(self) -> int:
+        self.counted = True
+        return self.row_count
+
+    def withColumn(self, *_args):
+        return self
+
+    def createOrReplaceTempView(self, name: str):
+        self.temp_views.append(name)
+
+
+def test_make_upsert_writer_idempotent_on_batch_replay():
+    sp = _import_stream_pageviews()
+    fake_f = types.SimpleNamespace(
+        col=lambda name: _Expr(name),
+        sum=lambda name: _Expr(name),
+        lit=lambda val: _Expr(str(val)),
+        current_timestamp=lambda: _Expr("now"),
+    )
+
+    with patch.object(sp, "F", fake_f):
+        writer = sp.make_upsert_writer("lakehouse.streaming.pageviews_hourly", checkpoint_name="ckpt-1")
+
+        # 1. Empty micro-batch: must consume count() and skip MERGE INTO
+        spark_empty = _FakeSparkForUpsert(already_committed=False)
+        batch_empty = _FakeBatchDF(row_count=0, spark_session=spark_empty)
+        writer(batch_empty, 0)
+        assert batch_empty.counted is True
+        assert batch_empty.unpersisted is True
+        assert spark_empty.sql_calls == []
+
+        # 2. Fresh non-empty micro-batch: runs additive MERGE INTO with checkpoint_name
+        spark_fresh = _FakeSparkForUpsert(already_committed=False)
+        batch_fresh = _FakeBatchDF(row_count=3, spark_session=spark_fresh)
+        writer(batch_fresh, 1)
+        assert batch_fresh.counted is True
+        assert batch_fresh.unpersisted is True
+        assert batch_fresh.temp_views == ["micro_batch_updates"]
+        assert len(spark_fresh.sql_calls) == 1
+        sql = spark_fresh.sql_calls[0]
+        assert "MERGE INTO lakehouse.streaming.pageviews_hourly" in sql
+        assert "target.view_count = target.view_count + source.view_count" in sql
+        assert "checkpoint_name" in sql
+
+        # 3. Replayed batch_id after crash recovery: consumes count() and skips MERGE INTO
+        spark_replay = _FakeSparkForUpsert(already_committed=True)
+        batch_replay = _FakeBatchDF(row_count=3, spark_session=spark_replay)
+        writer(batch_replay, 1)
+        assert batch_replay.counted is True
+        assert batch_replay.unpersisted is True
+        assert spark_replay.sql_calls == []

@@ -46,21 +46,34 @@ wait_for_healthy() {
 wait_for_stream_started() {
     local log_file="$1"
     local max_attempts="${2:-60}"
+    local stream_pid="${3:-}"
     for _ in $(seq 1 "${max_attempts}"); do
         if grep -q "STREAM STARTED" "${log_file}" 2>/dev/null; then
             echo "=== Spark streaming query started ==="
             return 0
         fi
+        if grep -q "STREAM TERMINATED" "${log_file}" 2>/dev/null; then
+            echo "ERROR: Spark streaming query terminated before starting:" >&2
+            tail -n 40 "${log_file}" >&2 || true
+            return 1
+        fi
+        if [[ -n "${stream_pid}" ]] && ! kill -0 "${stream_pid}" 2>/dev/null; then
+            echo "ERROR: Spark streaming process (pid=${stream_pid}) exited before starting:" >&2
+            tail -n 40 "${log_file}" >&2 || true
+            return 1
+        fi
         sleep 1
     done
-    echo "WARNING: STREAM STARTED not seen within ${max_attempts}s, continuing..." >&2
-    return 0
+    echo "ERROR: STREAM STARTED not seen within ${max_attempts}s:" >&2
+    tail -n 40 "${log_file}" >&2 || true
+    return 1
 }
 
 wait_for_stream_rows() {
     local log_file="$1"
     local target_rows="$2"
     local timeout_sec="${3:-300}"
+    local stream_pid="${4:-}"
     local total=0
     local attempts=$((timeout_sec / 2))
     for _ in $(seq 1 "${attempts}"); do
@@ -73,10 +86,16 @@ wait_for_stream_rows() {
             echo "=== Streaming processed ${total}/${target_rows} cumulative rows ==="
             return 0
         fi
+        if [[ -n "${stream_pid}" ]] && ! kill -0 "${stream_pid}" 2>/dev/null; then
+            echo "ERROR: Spark streaming process (pid=${stream_pid}) exited at ${total}/${target_rows} rows:" >&2
+            tail -n 40 "${log_file}" >&2 || true
+            return 1
+        fi
         sleep 2
     done
-    echo "WARNING: Streaming reached ${total}/${target_rows} rows within ${timeout_sec}s" >&2
-    return 0
+    echo "ERROR: Streaming timed out at ${total}/${target_rows} rows within ${timeout_sec}s:" >&2
+    tail -n 40 "${log_file}" >&2 || true
+    return 1
 }
 
 run_chunked_silver() {
@@ -148,14 +167,19 @@ cleanup_and_upload() {
         aws_mount=(-v "${HOME}/.aws:/tmp/.aws:ro" -e "AWS_PROFILE=${AWS_PROFILE}" -e "AWS_SDK_LOAD_CONFIG=1")
     fi
 
-    docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp \
+    local upload_ok=false
+    if docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp \
         "${aws_mount[@]}" \
         -v "$(pwd)/${OUT_DIR}:/results:ro" \
         docker.io/amazon/aws-cli:2.43.2 \
         s3 sync /results "s3://${BUCKET}/experiments/${RUN_ID}/" \
-        --region "${AWS_REGION}" || echo "WARNING: S3 upload failed"
+        --region "${AWS_REGION}"; then
+        upload_ok=true
+    else
+        echo "ERROR: S3 upload failed for ${OUT_DIR}; keeping EC2 alive to avoid losing local results." >&2
+    fi
 
-    if [[ "${AUTO_SHUTDOWN}" == "true" ]]; then
+    if [[ "${AUTO_SHUTDOWN}" == "true" && "${upload_ok}" == "true" ]]; then
         echo "=== Auto-shutdown enabled. Terminating EC2 in 10s... ==="
         sleep 10
         sudo shutdown -h now
@@ -212,7 +236,9 @@ done
 
 # 6. Experiment C & D: Streaming rate + Failure recovery
 STREAM_LOG="${OUT_DIR}/streaming_experiments.log"
+RECOVERY_REPLAY_LOG="${OUT_DIR}/recovery_replay.log"
 RATE_CSV="${OUT_DIR}/streaming_rate.csv"
+STREAM_TABLE="lakehouse.streaming.pageviews_${RUN_ID//[^a-zA-Z0-9_]/_}"
 make stream-up
 wait_for_healthy wiki-obs-kafka
 docker exec wiki-obs-kafka /opt/kafka/bin/kafka-topics.sh \
@@ -224,19 +250,20 @@ docker exec wiki-obs-kafka /opt/kafka/bin/kafka-topics.sh \
 
 make spark-stream BUCKET="${BUCKET}" AWS_REGION="${AWS_REGION}" \
     SHUFFLE_PARTITIONS="${STREAM_SHUFFLE_PARTITIONS}" \
-    EXTRA_ARGS="--checkpoint-name ${RUN_ID} --trigger-seconds ${STREAM_TRIGGER_SECONDS}" \
+    EXTRA_ARGS="--table ${STREAM_TABLE} --checkpoint-name ${RUN_ID} --trigger-seconds ${STREAM_TRIGGER_SECONDS}" \
     > "${STREAM_LOG}" 2>&1 &
 STREAM_PID=$!
-wait_for_stream_started "${STREAM_LOG}"
+wait_for_stream_started "${STREAM_LOG}" 60 "${STREAM_PID}"
 
 cumulative_rows=0
 for rate in 2000 10000 0; do
     echo "=== Replay rate=${rate} events/s ===" | tee -a "${STREAM_LOG}"
     make replay-run BUCKET="${BUCKET}" AWS_REGION="${AWS_REGION}" \
         START="${START_DATE}T00" END="${START_DATE}T00" \
-        EXTRA_ARGS="--rate-limit ${rate} --max-events 50000"
+        EXTRA_ARGS="--rate-limit ${rate} --max-events 50000" \
+        | tee -a "${RECOVERY_REPLAY_LOG}"
     cumulative_rows=$((cumulative_rows + 50000))
-    wait_for_stream_rows "${STREAM_LOG}" "${cumulative_rows}" 300
+    wait_for_stream_rows "${STREAM_LOG}" "${cumulative_rows}" 300 "${STREAM_PID}"
 done
 
 echo "batch_id,input_rows,input_rps,processed_rps,duration_ms,trigger_ms,falling_behind" > "${RATE_CSV}"
@@ -257,34 +284,66 @@ grep "STREAM METRICS" "${STREAM_LOG}" | awk -v trig="$((STREAM_TRIGGER_SECONDS *
 }' >> "${RATE_CSV}" || true
 
 echo "=== Failure recovery test: replay + mid-stream consumer kill ===" | tee -a "${STREAM_LOG}"
+RECOVERY_END_HOUR="${START_DATE}T00"
+RECOVERY_EVENTS=50000
+EXPECTED_HOURS=1
+if [[ "${END_HOUR}" > "${START_DATE}T00" ]]; then
+    RECOVERY_END_HOUR="${START_DATE}T01"
+    RECOVERY_EVENTS=100000
+    EXPECTED_HOURS=2
+fi
+
 make replay-run BUCKET="${BUCKET}" AWS_REGION="${AWS_REGION}" \
-    START="${START_DATE}T00" END="${START_DATE}T00" \
+    START="${START_DATE}T00" END="${RECOVERY_END_HOUR}" \
     EXTRA_ARGS="--rate-limit 5000 --max-events 50000" \
-    >> "${STREAM_LOG}" 2>&1 &
+    >> "${RECOVERY_REPLAY_LOG}" 2>&1 &
 REPLAY_BG_PID=$!
 sleep 4
 docker kill wiki-obs-spark-stream || true
 wait "${STREAM_PID}" || true
 wait "${REPLAY_BG_PID}" || true
-cumulative_rows=$((cumulative_rows + 50000))
+cat "${RECOVERY_REPLAY_LOG}" >> "${STREAM_LOG}"
+cumulative_rows=$((cumulative_rows + RECOVERY_EVENTS))
 
 echo "=== Resuming consumer from S3 checkpoint ${RUN_ID} ===" | tee -a "${STREAM_LOG}"
 t_resume_start=$(date +%s)
 make spark-stream BUCKET="${BUCKET}" AWS_REGION="${AWS_REGION}" \
     SHUFFLE_PARTITIONS="${STREAM_SHUFFLE_PARTITIONS}" \
-    EXTRA_ARGS="--checkpoint-name ${RUN_ID} --trigger-seconds ${STREAM_TRIGGER_SECONDS}" \
+    EXTRA_ARGS="--table ${STREAM_TABLE} --checkpoint-name ${RUN_ID} --trigger-seconds ${STREAM_TRIGGER_SECONDS}" \
     >> "${STREAM_LOG}" 2>&1 &
 STREAM_PID=$!
-wait_for_stream_rows "${STREAM_LOG}" "${cumulative_rows}" 300
+wait_for_stream_rows "${STREAM_LOG}" "${cumulative_rows}" 300 "${STREAM_PID}"
 recovery_seconds=$(( $(date +%s) - t_resume_start ))
 
 docker stop wiki-obs-spark-stream || true
 wait "${STREAM_PID}" || true
 make stream-down
 
+read -r expected_keys expected_total_views < <(awk '/REPLAY GROUND_TRUTH/ {
+    h=""; k=0; v=0;
+    for (i=1; i<=NF; i++) {
+        if ($i ~ /^hour=/) { split($i, a, "="); h=a[2]; }
+        else if ($i ~ /^distinct_keys=/) { split($i, a, "="); k=a[2]; }
+        else if ($i ~ /^total_views=/) { split($i, a, "="); v=a[2]; }
+    }
+    if (h != "") {
+        keys_by_hour[h] = k + 0;
+        views_by_hour[h] = v + 0;
+    }
+} END {
+    sk=0; sv=0;
+    for (h in keys_by_hour) { sk += keys_by_hour[h]; sv += views_by_hour[h]; }
+    print sk, sv;
+}' "${RECOVERY_REPLAY_LOG}")
+
+VERIFY_EXTRA_ARGS="--table ${STREAM_TABLE} --recovery-seconds ${recovery_seconds}"
+if [[ "${expected_keys}" -gt 0 ]]; then
+    VERIFY_EXTRA_ARGS="${VERIFY_EXTRA_ARGS} --expected-keys ${expected_keys} --expected-total-views ${expected_total_views} --expected-distinct-hours ${EXPECTED_HOURS}"
+fi
+
 make spark-verify-stream BUCKET="${BUCKET}" AWS_REGION="${AWS_REGION}" \
     CHECKPOINT_NAME="${RUN_ID}" \
-    EXTRA_ARGS="--recovery-seconds ${recovery_seconds}" \
+    EXTRA_ARGS="${VERIFY_EXTRA_ARGS}" \
     | tee "${OUT_DIR}/failure_recovery.md"
 
 # 7. Experiment E: ClickHouse load + Raw vs Preaggregated benchmark

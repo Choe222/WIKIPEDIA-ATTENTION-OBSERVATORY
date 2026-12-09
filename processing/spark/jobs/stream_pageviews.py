@@ -103,13 +103,14 @@ def ensure_streaming_table(spark: SparkSession, table_name: str) -> None:
     spark.sql(
         f"""
         CREATE TABLE IF NOT EXISTS {table_name} (
-            event_hour   TIMESTAMP,
-            language     STRING,
-            platform     STRING,
-            page_title   STRING,
-            view_count   BIGINT,
-            batch_id     BIGINT,
-            updated_at   TIMESTAMP
+            event_hour       TIMESTAMP,
+            language         STRING,
+            platform         STRING,
+            page_title       STRING,
+            view_count       BIGINT,
+            batch_id         BIGINT,
+            checkpoint_name  STRING,
+            updated_at       TIMESTAMP
         )
         USING iceberg
         PARTITIONED BY (days(event_hour), language)
@@ -120,23 +121,51 @@ def ensure_streaming_table(spark: SparkSession, table_name: str) -> None:
         )
         """
     )
+    existing_cols = {f.name for f in spark.table(table_name).schema.fields}
+    if "checkpoint_name" not in existing_cols:
+        spark.sql(f"ALTER TABLE {table_name} ADD COLUMNS (checkpoint_name STRING)")
 
 
-def make_upsert_writer(table_name: str):
+def make_upsert_writer(table_name: str, checkpoint_name: str = "default"):
     """Return a foreachBatch function that atomically merges micro-batch aggregates into Iceberg."""
 
     def write_batch(batch_df: DataFrame, batch_id: int) -> None:
-        batch_df.persist()
+        aggregated = (
+            batch_df.groupBy("event_hour", "language", "platform", "page_title")
+            .agg(F.sum("view_count").alias("view_count"))
+            .persist()
+        )
         try:
-            if batch_df.isEmpty():
+            # Calling count() after groupBy consumes all upstream dedup partitions cleanly.
+            if aggregated.count() == 0:
                 return
 
-            enriched = batch_df.withColumn("batch_id", F.lit(batch_id)).withColumn(
-                "updated_at", F.current_timestamp()
+            spark = batch_df.sparkSession
+            already_committed = not (
+                spark.table(table_name)
+                .filter(
+                    (F.col("checkpoint_name") == F.lit(checkpoint_name))
+                    & (F.col("batch_id") >= F.lit(batch_id))
+                )
+                .limit(1)
+                .isEmpty()
+            )
+            if already_committed:
+                logger.info(
+                    "SKIP already-committed batch_id=%d for checkpoint=%s (idempotent recovery)",
+                    batch_id,
+                    checkpoint_name,
+                )
+                return
+
+            enriched = (
+                aggregated.withColumn("batch_id", F.lit(batch_id).cast("bigint"))
+                .withColumn("checkpoint_name", F.lit(checkpoint_name))
+                .withColumn("updated_at", F.current_timestamp())
             )
             enriched.createOrReplaceTempView("micro_batch_updates")
 
-            batch_df.sparkSession.sql(
+            spark.sql(
                 f"""
                 MERGE INTO {table_name} AS target
                 USING micro_batch_updates AS source
@@ -145,21 +174,72 @@ def make_upsert_writer(table_name: str):
                    AND target.platform = source.platform
                    AND target.page_title = source.page_title
                 WHEN MATCHED THEN UPDATE SET
-                    target.view_count = source.view_count,
+                    target.view_count = target.view_count + source.view_count,
                     target.batch_id = source.batch_id,
+                    target.checkpoint_name = source.checkpoint_name,
                     target.updated_at = source.updated_at
                 WHEN NOT MATCHED THEN INSERT (
-                    event_hour, language, platform, page_title, view_count, batch_id, updated_at
+                    event_hour, language, platform, page_title, view_count, batch_id, checkpoint_name, updated_at
                 ) VALUES (
                     source.event_hour, source.language, source.platform, source.page_title,
-                    source.view_count, source.batch_id, source.updated_at
+                    source.view_count, source.batch_id, source.checkpoint_name, source.updated_at
                 )
                 """
             )
         finally:
-            batch_df.unpersist()
+            aggregated.unpersist()
 
     return write_batch
+
+
+def build_deduped_stream(raw_stream: DataFrame, watermark_hours: int) -> DataFrame:
+    """Parse Kafka JSON records and deduplicate within watermark using a single stateful operator."""
+    payload_schema = T.StructType(
+        [
+            T.StructField("event_hour", T.StringType(), nullable=False),
+            T.StructField("language", T.StringType(), nullable=False),
+            T.StructField("platform", T.StringType(), nullable=False),
+            T.StructField("page_title", T.StringType(), nullable=False),
+            T.StructField("view_count", T.LongType(), nullable=False),
+            T.StructField("line_id", T.StringType(), nullable=True),
+            T.StructField("emitted_at", T.StringType(), nullable=True),
+        ]
+    )
+
+    parsed = (
+        raw_stream.select(
+            F.from_json(F.col("value").cast("string"), payload_schema).alias("data")
+        )
+        .select("data.*")
+        .withColumn("event_hour", F.to_timestamp("event_hour"))
+        .withColumn(
+            "dedup_key",
+            F.coalesce(
+                F.col("line_id"),
+                F.concat_ws(
+                    ":",
+                    F.col("event_hour").cast("string"),
+                    F.col("language"),
+                    F.col("platform"),
+                    F.col("page_title"),
+                ),
+            ),
+        )
+        .filter(
+            F.col("event_hour").isNotNull()
+            & F.col("language").isNotNull()
+            & F.col("platform").isNotNull()
+            & F.col("page_title").isNotNull()
+            & (F.col("view_count") > 0)
+        )
+    )
+
+    # Spark 3.5 forbids placing the watermark column in dropDuplicatesWithinWatermark
+    # and forbids chaining dedup + groupBy in update mode. Single-op append mode emits
+    # unseen records immediately while bounding dedup state, and foreachBatch aggregates.
+    return parsed.withWatermark("event_hour", f"{watermark_hours} hours").dropDuplicatesWithinWatermark(
+        ["dedup_key"]
+    )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -243,18 +323,6 @@ def main(argv: list[str] | None = None) -> int:
     spark.streams.addListener(MetricsListener())
     ensure_streaming_table(spark, args.table)
 
-    payload_schema = T.StructType(
-        [
-            T.StructField("event_hour", T.StringType(), nullable=False),
-            T.StructField("language", T.StringType(), nullable=False),
-            T.StructField("platform", T.StringType(), nullable=False),
-            T.StructField("page_title", T.StringType(), nullable=False),
-            T.StructField("view_count", T.LongType(), nullable=False),
-            T.StructField("line_id", T.StringType(), nullable=True),
-            T.StructField("emitted_at", T.StringType(), nullable=True),
-        ]
-    )
-
     fail_on_data_loss = "false" if args.allow_data_loss else "true"
     raw_stream = (
         spark.readStream.format("kafka")
@@ -266,37 +334,7 @@ def main(argv: list[str] | None = None) -> int:
         .load()
     )
 
-    parsed = (
-        raw_stream.select(
-            F.from_json(F.col("value").cast("string"), payload_schema).alias("data")
-        )
-        .select("data.*")
-        .withColumn("event_hour", F.to_timestamp("event_hour"))
-        .withColumn(
-            "dedup_key",
-            F.coalesce(
-                F.col("line_id"),
-                F.concat_ws(":", F.col("event_hour").cast("string"), F.col("language"), F.col("platform"), F.col("page_title")),
-            ),
-        )
-        .filter(
-            F.col("event_hour").isNotNull()
-            & F.col("language").isNotNull()
-            & F.col("platform").isNotNull()
-            & F.col("page_title").isNotNull()
-            & (F.col("view_count") > 0)
-        )
-    )
-
-    # Deduplicate replayed source lines within the watermark horizon before summing per Silver grain.
-    # Re-emitting the exact same raw file produces identical `line_id`s and will not double-count
-    # views within the watermark horizon (events older than watermark are reconciled via Batch).
-    aggregated = (
-        parsed.withWatermark("event_hour", f"{args.watermark_hours} hours")
-        .dropDuplicatesWithinWatermark(["event_hour", "dedup_key"])
-        .groupBy("event_hour", "language", "platform", "page_title")
-        .agg(F.sum("view_count").alias("view_count"))
-    )
+    deduped = build_deduped_stream(raw_stream, args.watermark_hours)
 
     checkpoint_scheme = "s3" if args.catalog_type == "glue" else "s3a"
     checkpoint_path = (
@@ -304,8 +342,8 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     query = (
-        aggregated.writeStream.outputMode("update")
-        .foreachBatch(make_upsert_writer(args.table))
+        deduped.writeStream.outputMode("append")
+        .foreachBatch(make_upsert_writer(args.table, checkpoint_name=args.checkpoint_name))
         .option("checkpointLocation", checkpoint_path)
         .trigger(processingTime=f"{args.trigger_seconds} seconds")
         .start()

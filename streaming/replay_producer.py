@@ -120,6 +120,8 @@ def replay_hour(
     obj = s3_client.get_object(Bucket=bucket, Key=key)
     tracker = DeliveryTracker()
     enqueued = 0
+    seen_keys: set[tuple[str, str, str]] = set()
+    total_views = 0
     window_start = time.monotonic()
 
     with gzip.GzipFile(fileobj=obj["Body"], mode="rb") as gz:
@@ -144,6 +146,8 @@ def replay_hour(
                     producer.poll(0.1)
 
             enqueued += 1
+            seen_keys.add((event["language"], event["platform"], event["page_title"]))
+            total_views += int(event["view_count"])
             if enqueued % 500 == 0:
                 producer.poll(0)
 
@@ -177,6 +181,12 @@ def replay_hour(
         enqueued,
         elapsed,
         tracker.delivered / elapsed,
+    )
+    logger.info(
+        "REPLAY GROUND_TRUTH hour=%s distinct_keys=%d total_views=%d",
+        event_hour_iso,
+        len(seen_keys),
+        total_views,
     )
     return stats
 
