@@ -1283,3 +1283,48 @@ def test_e02_storage_layout_benchmark_pruning_stats(spark_local, tmp_path):
     assert r_only["vi_pruned_files"] == 1
     assert r_only["pruned_bytes_saved_pct"] == 0.0
     assert len(r_lang["q1_vi_samples_ms"]) == 2
+
+
+@pytest.mark.skipif(not _has_iceberg_jar(), reason="Requires Iceberg Spark runtime JAR (run inside wiki-obs-spark)")
+def test_benchmark_compute_optimization_aqe_and_partitions_equivalence(spark_local, tmp_path):
+    from processing.spark.jobs import benchmark_compute_optimization as opt
+    from processing.spark.jobs import silver_pageviews as silver
+
+    spark, _ = spark_local
+    tbl = "lakehouse.silver.opt_bench_silver"
+    silver.ensure_silver_table(spark, table_name=tbl, partition_layout="day_lang")
+
+    ts = datetime(2026, 11, 16, 10, tzinfo=timezone.utc)
+    raw_root = tmp_path / "raw_opt"
+    p0 = _write_raw_hour(
+        raw_root,
+        ts,
+        [
+            "en Main_Page 1200 0",
+            "en Python_(programming_language) 600 0",
+            "vi Trang_Ch%C3%ADnh 350 0",
+            "vi Vi%E1%BB%87t_Nam 500 0",
+        ],
+    )
+    df, quality, staged = silver.transform_raw_to_silver_with_metrics(spark, [p0])
+    assert quality["corrupt_rows"] == 0
+    silver.write_silver_hours_atomically(df, tbl, ts, ts)
+    staged.unpersist()
+
+    payload = opt.run_optimization_matrix(
+        spark,
+        table_name=tbl,
+        start_ts="2026-11-16 00:00:00",
+        end_ts="2026-11-17 00:00:00",
+        partitions=[2, 4],
+        runs=2,
+    )
+    assert payload["all_checksums_match"] is True
+    assert payload["baseline_row_count"] == 4
+    assert len(payload["configs"]) == 4
+
+    out_json = tmp_path / "opt.json"
+    out_csv = tmp_path / "opt.csv"
+    opt.write_outputs(payload, str(out_json), str(out_csv))
+    assert out_json.exists() and out_csv.exists()
+    assert len(json.loads(out_json.read_text(encoding="utf-8"))["configs"]) == 4

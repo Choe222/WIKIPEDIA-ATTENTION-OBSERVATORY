@@ -224,7 +224,7 @@ def test_dashboard_long_tail_concentration_and_normalized_language_sql():
     assert "top_10_share_pct" in seen[0] and "top_100_share_pct" in seen[0] and "top_1pct_share_pct" in seen[0]
 
 
-@pytest.mark.parametrize("mode", ["scaleout", "layout", "volume"])
+@pytest.mark.parametrize("mode", ["scaleout", "layout", "volume", "monthly", "optimize"])
 def test_run_distributed_emr_modes_dry_run(tmp_path, mode):
     script = REPO_ROOT / "scripts/run_distributed_emr.sh"
     out_dir = tmp_path / f"emr_{mode}"
@@ -234,6 +234,9 @@ def test_run_distributed_emr_modes_dry_run(tmp_path, mode):
         "MODE": mode,
         "DRY_RUN": "true",
         "OUT_DIR": str(out_dir),
+        "BATCH_EXECUTORS": "4",
+        "START_MONTH": "2026-11",
+        "END_MONTH": "2026-11",
         "BUDGET_LEDGER_PATH": str(tmp_path / "absent_ledger.json"),
     }
     res = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, check=False)
@@ -248,6 +251,12 @@ def test_run_distributed_emr_modes_dry_run(tmp_path, mode):
     elif mode == "volume":
         rows = list(csv.DictReader((out_dir / "volume_scaling.csv").open(encoding="utf-8")))
         assert len(rows) == 2
+    elif mode == "monthly":
+        rows = list(csv.DictReader((out_dir / "cost_ledger.csv").open(encoding="utf-8")))
+        assert [r["executors"] for r in rows] == ["4", "4"]
+    elif mode == "optimize":
+        rows = list(csv.DictReader((out_dir / "cost_ledger.csv").open(encoding="utf-8")))
+        assert [r["job_name"] for r in rows] == ["optimize-aqe-parts"]
 
 
 def test_replay_producer_speedup_factor_and_manifest_out(tmp_path, monkeypatch):
@@ -354,3 +363,89 @@ def test_iam_policy_json_files_and_setup_script_valid():
 
     setup_sh = REPO_ROOT / "infra/iam/setup_iam_admin.sh"
     assert subprocess.run(["bash", "-n", str(setup_sh)], check=False).returncode == 0
+
+
+def test_parse_spark_event_logs_multihost_and_shuffle_metrics(tmp_path):
+    from scripts.parse_spark_event_logs import analyze_event_logs
+
+    events = [
+        {"Event": "SparkListenerApplicationStart", "App ID": "app-123", "App Name": "wiki-obs-silver"},
+        {"Event": "SparkListenerExecutorAdded", "Executor ID": "1", "Executor Info": {"Host": "172.31.1.10", "Total Cores": 2}},
+        {"Event": "SparkListenerExecutorAdded", "Executor ID": "2", "Executor Info": {"Host": "172.31.1.11", "Total Cores": 2}},
+        {"Event": "SparkListenerExecutorAdded", "Executor ID": "3", "Executor Info": {"Host": "172.31.1.12", "Total Cores": 2}},
+        {"Event": "SparkListenerExecutorAdded", "Executor ID": "4", "Executor Info": {"Host": "172.31.1.13", "Total Cores": 2}},
+        {"Event": "SparkListenerStageCompleted", "Stage Info": {"Stage ID": 0, "Stage Attempt ID": 0, "Stage Name": "exchange"}},
+        {
+            "Event": "SparkListenerTaskEnd",
+            "Stage ID": 0,
+            "Stage Attempt ID": 0,
+            "Task End Reason": {"Reason": "Success"},
+            "Task Info": {"Executor ID": "1", "Host": "172.31.1.10", "Duration": 100},
+            "Task Metrics": {
+                "Input Metrics": {"Bytes Read": 1000},
+                "Shuffle Read Metrics": {"Remote Bytes Read": 100, "Local Bytes Read": 50},
+                "Shuffle Write Metrics": {"Shuffle Bytes Written": 500},
+                "Disk Bytes Spilled": 256,
+                "Memory Bytes Spilled": 512,
+            },
+        },
+        {
+            "Event": "SparkListenerTaskEnd",
+            "Stage ID": 0,
+            "Stage Attempt ID": 0,
+            "Task End Reason": {"Reason": "Success"},
+            "Task Info": {"Executor ID": "2", "Host": "172.31.1.11", "Duration": 100},
+            "Task Metrics": {"Input Metrics": {"Bytes Read": 1000}, "Shuffle Write Metrics": {"Shuffle Bytes Written": 500}},
+        },
+        {
+            "Event": "SparkListenerTaskEnd",
+            "Stage ID": 0,
+            "Stage Attempt ID": 0,
+            "Task End Reason": {"Reason": "Success"},
+            "Task Info": {"Executor ID": "3", "Host": "172.31.1.12", "Duration": 500},
+            "Task Metrics": {"Input Metrics": {"Bytes Read": 0}},
+        },
+    ]
+    log_file = tmp_path / "app-123"
+    log_file.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+
+    report = analyze_event_logs(str(tmp_path))
+    assert report["applications_analyzed"] == 1
+    assert report["max_distinct_hosts_per_app"] == 4
+    app = report["applications"][0]
+    assert app["executor_count"] == 4
+    assert app["total_executor_cores"] == 8
+    assert app["shuffle_write_ratio"] == 0.5
+    assert app["max_straggler_ratio"] == 5.0
+    assert app["disk_spill_bytes"] == 256
+
+
+def test_plot_experiment_charts_extended_e05_e06_and_optimization(tmp_path):
+    from scripts.plot_experiment_charts import generate_charts
+
+    results_dir = tmp_path / "results"
+    out_dir = tmp_path / "charts"
+    results_dir.mkdir()
+    (results_dir / "e05_recovery.json").write_text(
+        json.dumps({"recovery_seconds": 18.5, "catchup_seconds": 9.2}), encoding="utf-8"
+    )
+    (results_dir / "volume_scaling.csv").write_text(
+        "window_label,elapsed_seconds\n1d,42.0\n7d,198.5\n", encoding="utf-8"
+    )
+    (results_dir / "compute_optimization.json").write_text(
+        json.dumps(
+            {
+                "configs": [
+                    {"config_id": "aqe_off_p64", "aqe_enabled": False, "shuffle_partitions": 64, "median_ms": 120.0},
+                    {"config_id": "aqe_on_p64", "aqe_enabled": True, "shuffle_partitions": 64, "median_ms": 85.0},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    manifest = generate_charts(results_dir, out_dir)
+    names = {c["chart"] for c in manifest["charts"]}
+    assert {"e05_recovery.svg", "e06_volume_scaling.svg", "o02_o06_compute_optimization.svg"} <= names
+    for name in names:
+        assert "<svg" in (out_dir / name).read_text(encoding="utf-8")

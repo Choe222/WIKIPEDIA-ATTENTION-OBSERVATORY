@@ -23,12 +23,16 @@ APP_ID="${APP_ID:-}"
 EXECUTION_ROLE_ARN="${EXECUTION_ROLE_ARN:-}"
 WAREHOUSE_PREFIX="${WAREHOUSE_PREFIX:-iceberg-warehouse-glue}"
 RUN_ID="${RUN_ID:-emr-$(date -u +%Y%m%dT%H%M%SZ)}"
-MODE="${MODE:-smoke}"                   # smoke | scaleout | full
-START_MONTH="${START_MONTH:-2026-06}"   # YYYY-MM
+MODE="${MODE:-smoke}"                   # smoke | scaleout | layout | volume | optimize | monthly | full
+START_MONTH="${START_MONTH:-2026-11}"   # YYYY-MM
 END_MONTH="${END_MONTH:-2026-11}"       # YYYY-MM
+BATCH_EXECUTORS="${BATCH_EXECUTORS:-4}"
+BATCH_SHUFFLE_PARTITIONS="${BATCH_SHUFFLE_PARTITIONS:-64}"
 MAX_COMPUTE_USD="${MAX_COMPUTE_USD:-25.00}"
-SILVER_TIMEOUT_MIN="${SILVER_TIMEOUT_MIN:-18}"
-GOLD_TIMEOUT_MIN="${GOLD_TIMEOUT_MIN:-25}"
+SILVER_TIMEOUT_MIN="${SILVER_TIMEOUT_MIN:-45}"
+GOLD_TIMEOUT_MIN="${GOLD_TIMEOUT_MIN:-45}"
+OPTIMIZE_START_DATE="${OPTIMIZE_START_DATE:-2026-11-01}"
+OPTIMIZE_END_DATE="${OPTIMIZE_END_DATE:-2026-11-03}"
 SCALEOUT_SPECS="${SCALEOUT_SPECS:-1:16:20 2:32:15 4:64:12}"
 SCALEOUT_RUNS="${SCALEOUT_RUNS:-1}"
 SPARK_EVENT_LOG_S3_URI="${SPARK_EVENT_LOG_S3_URI:-s3://${BUCKET}/emr-logs/${RUN_ID}/}"
@@ -439,18 +443,26 @@ run_monthly_batch() {
             h_start=$(date -u -d "${d_start} -7 days" +"%Y-%m-%dT00")
             first=false
         fi
-        submit_and_wait "silver-${ym}" "${JOB_ROOT}/silver_pageviews.py" 16 256 "${SILVER_TIMEOUT_MIN}" "${n_days}" \
+        submit_and_wait "silver-${ym}" "${JOB_ROOT}/silver_pageviews.py" "${BATCH_EXECUTORS}" "${BATCH_SHUFFLE_PARTITIONS}" "${SILVER_TIMEOUT_MIN}" "${n_days}" \
             --bucket "${BUCKET}" --region "${AWS_REGION}" --catalog-type glue \
             --warehouse-prefix "${WAREHOUSE_PREFIX}" \
             --start "${h_start}" --end "${d_end}T23"
     done
     for ym in $(iter_months); do
         read -r d_start d_end n_days <<< "$(month_bounds "${ym}")"
-        submit_and_wait "gold-${ym}" "${JOB_ROOT}/gold_attention_metrics.py" 16 256 "${GOLD_TIMEOUT_MIN}" "${n_days}" \
+        submit_and_wait "gold-${ym}" "${JOB_ROOT}/gold_attention_metrics.py" "${BATCH_EXECUTORS}" "${BATCH_SHUFFLE_PARTITIONS}" "${GOLD_TIMEOUT_MIN}" "${n_days}" \
             --bucket "${BUCKET}" --region "${AWS_REGION}" --catalog-type glue \
             --warehouse-prefix "${WAREHOUSE_PREFIX}" \
             --start-date "${d_start}" --end-date "${d_end}"
     done
+}
+
+run_optimize() {
+    submit_and_wait "optimize-aqe-parts" "${JOB_ROOT}/benchmark_compute_optimization.py" 2 64 "${SILVER_TIMEOUT_MIN}" 3 \
+        --bucket "${BUCKET}" --region "${AWS_REGION}" --catalog-type glue \
+        --warehouse-prefix "${WAREHOUSE_PREFIX}" \
+        --table lakehouse.silver.pageviews_hourly \
+        --start-date "${OPTIMIZE_START_DATE}" --end-date "${OPTIMIZE_END_DATE}" --runs 3
 }
 
 upload_jobs
@@ -459,8 +471,10 @@ case "${MODE}" in
     scaleout) run_scaleout ;;
     layout)   run_layout ;;
     volume)   run_volume ;;
-    full)     run_smoke; run_scaleout; run_layout; run_volume; run_monthly_batch ;;
-    *)        echo "ERROR: unknown MODE=${MODE} (expected smoke|scaleout|layout|volume|full)" >&2; exit 2 ;;
+    optimize) run_optimize ;;
+    monthly)  run_monthly_batch ;;
+    full)     run_smoke; run_scaleout; run_layout; run_volume; run_optimize; run_monthly_batch ;;
+    *)        echo "ERROR: unknown MODE=${MODE} (expected smoke|scaleout|layout|volume|optimize|monthly|full)" >&2; exit 2 ;;
 esac
 
 if [[ "${DRY_RUN}" != "true" ]]; then

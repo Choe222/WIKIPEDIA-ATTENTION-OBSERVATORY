@@ -132,6 +132,53 @@ def generate_charts(results_dir: Path, out_dir: Path) -> dict[str, Any]:
             p.write_text(_svg_bar_chart("E04 Streaming Micro-Batch Duration", "Duration (ms)", bars), encoding="utf-8")
             generated.append({"experiment": "E04", "chart": p.name})
 
+    # E05: Streaming Recovery
+    e05_json = results_dir / "e05_recovery.json"
+    if e05_json.exists():
+        data = json.loads(e05_json.read_text(encoding="utf-8"))
+        bars = []
+        rec_s = _try_float(data.get("recovery_seconds"))
+        cat_s = _try_float(data.get("catchup_seconds"))
+        if rec_s is not None:
+            bars.append(("Recovery (s)", rec_s, "#ea580c"))
+        if cat_s is not None:
+            bars.append(("Catch-up (s)", cat_s, "#2563eb"))
+        if bars:
+            p = out_dir / "e05_recovery.svg"
+            p.write_text(_svg_bar_chart("E05 Fault Injection Recovery Time", "Seconds", bars), encoding="utf-8")
+            generated.append({"experiment": "E05", "chart": p.name})
+
+    # E06: Volume Scaling
+    vol_csv = results_dir / "volume_scaling.csv"
+    if vol_csv.exists():
+        with vol_csv.open(encoding="utf-8") as fh:
+            rows = list(csv.DictReader(fh))
+        bars = []
+        for r in rows:
+            sec = _try_float(r.get("elapsed_seconds"))
+            if sec is not None:
+                bars.append((r.get("window_label") or f"{r.get('days', '?')}d", sec, "#7c3aed"))
+        if bars:
+            p = out_dir / "e06_volume_scaling.svg"
+            p.write_text(_svg_bar_chart("E06 Multi-Volume Batch Scaling", "Elapsed Seconds", bars), encoding="utf-8")
+            generated.append({"experiment": "E06", "chart": p.name})
+
+    # O02 / O06: Compute Optimization (AQE & Shuffle Partitions)
+    opt_json = results_dir / "compute_optimization.json"
+    if opt_json.exists():
+        data = json.loads(opt_json.read_text(encoding="utf-8"))
+        bars = []
+        for row in data.get("configs") or []:
+            med = _try_float(row.get("median_ms"))
+            if med is not None:
+                aqe = bool(row.get("aqe_enabled"))
+                label = f"{'AQE' if aqe else 'NoAQE'}-p{row.get('shuffle_partitions')}"
+                bars.append((label, med, "#059669" if aqe else "#6b7280"))
+        if bars:
+            p = out_dir / "o02_o06_compute_optimization.svg"
+            p.write_text(_svg_bar_chart("O02/O06 AQE & Shuffle Partitions Latency", "Median Latency (ms)", bars), encoding="utf-8")
+            generated.append({"experiment": "O02_O06", "chart": p.name})
+
     manifest = {"results_dir": str(results_dir), "out_dir": str(out_dir), "charts": generated}
     (out_dir / "charts_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return manifest

@@ -23,6 +23,7 @@ ENTRY_POINTS = (
     "verify_streaming_recovery.py",
     "iceberg_maintenance.py",
     "benchmark_storage_layout.py",
+    "benchmark_compute_optimization.py",
 )
 
 

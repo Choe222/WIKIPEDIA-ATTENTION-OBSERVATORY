@@ -216,22 +216,17 @@ for sub_mode in smoke scaleout layout volume; do
         BUDGET_SCOPE="experiment:${RUN_ID}" bash scripts/run_distributed_emr.sh
 done
 
-# 5. Full Silver + Gold window build on EMR Serverless (4 executors)
-RUN_ID="${RUN_ID}" MODE="smoke" OUT_DIR="${OUT_DIR}" BUDGET_SCOPE="experiment:${RUN_ID}" \
-    SILVER_TIMEOUT_MIN=60 GOLD_TIMEOUT_MIN=60 \
-    "${PYTHON_BIN}" - <<PY || true
-print("Submitting full Silver/Gold window via EMR orchestrator")
-PY
-"${PYTHON_BIN}" scripts/hourly_orchestrator.py \
-    --bucket "${BUCKET}" --region "${AWS_REGION}" "${PROFILE_ARGS[@]}" \
-    --execution-backend emr_serverless --catalog-type glue \
-    --warehouse-prefix "${WAREHOUSE_PREFIX}" \
-    --app-id "${BATCH_APP_ID}" --execution-role-arn "${BATCH_EXECUTION_ROLE_ARN}" \
-    --target-hour "${END_DATE}T23" \
-    --run-id "${RUN_ID}-gold-full" \
-    --out-dir "${OUT_DIR}/gold_full"
+# 5. Full Silver + Gold window build and O01/O02/O06 compute optimization on EMR Serverless
+START_MONTH="${SILVER_START_HOUR:0:7}" END_MONTH="${END_DATE:0:7}" \
+    BATCH_EXECUTORS="${BATCH_EXECUTORS:-4}" BATCH_SHUFFLE_PARTITIONS="${BATCH_SHUFFLE_PARTITIONS:-64}" \
+    RUN_ID="${RUN_ID}" MODE="monthly" OUT_DIR="${OUT_DIR}" \
+    BUDGET_SCOPE="experiment:${RUN_ID}" bash scripts/run_distributed_emr.sh
 
-# 6. C2 + C4 Streaming Replay (Private Kafka -> EMR Streaming -> Recovery)
+OPTIMIZE_START_DATE="${OPTIMIZE_START_DATE:-${START_DATE}}" OPTIMIZE_END_DATE="${OPTIMIZE_END_DATE:-${END_DATE}}" \
+    RUN_ID="${RUN_ID}" MODE="optimize" OUT_DIR="${OUT_DIR}" \
+    BUDGET_SCOPE="experiment:${RUN_ID}" bash scripts/run_distributed_emr.sh
+
+# 6. C2 + C4 Streaming Replay (Private Kafka -> EMR Streaming -> E04/E05 Fault Injection & Recovery)
 KAFKA_PRIVATE_IP=$(hostname -I | awk '{print $1}')
 export KAFKA_PRIVATE_IP KAFKA_PRIVATE_PORT
 docker compose -f streaming/docker-compose.cloud.yml up -d
@@ -268,12 +263,54 @@ for rate in 100 200 400; do
         EXTRA_ARGS="--bootstrap-servers ${KAFKA_PRIVATE_IP}:${KAFKA_PRIVATE_PORT} --topic wiki.pageviews.${RUN_ID} --rate-limit ${rate} --max-events 20000 --run-id ${RUN_ID}-r${rate} --manifest-out ${OUT_DIR}/replay_r${rate}.json"
 done
 
+# E05 Fault-injection: mid-stream cancel + restart using the same S3 checkpoint
+T_FAULT=$(date +%s)
 "${PYTHON_BIN}" scripts/stream_emr_controller.py \
     --ledger-path "${BUDGET_LEDGER_PATH}" \
     stop --session-id "${STREAM_SESSION_ID}" \
+    --region "${AWS_REGION}" "${PROFILE_ARGS[@]}" | tee "${OUT_DIR}/stream_e05_stop.json"
+
+T_RESTART=$(date +%s)
+"${PYTHON_BIN}" scripts/stream_emr_controller.py \
+    --ledger-path "${BUDGET_LEDGER_PATH}" \
+    start \
+    --session-id "${STREAM_SESSION_ID}-e05-recover" \
+    --checkpoint-name "${RUN_ID}" \
+    --topic "wiki.pageviews.${RUN_ID}" \
+    --bootstrap-servers "${KAFKA_PRIVATE_IP}:${KAFKA_PRIVATE_PORT}" \
+    --deadline-minutes 30 \
+    --max-compute-usd 10.00 \
+    --bucket "${BUCKET}" \
+    --region "${AWS_REGION}" "${PROFILE_ARGS[@]}" \
+    --app-id "${STREAM_APP_ID}" \
+    --execution-role-arn "${STREAM_EXECUTION_ROLE_ARN}" \
+    --catalog-type hadoop \
+    --warehouse-prefix "${STREAM_WAREHOUSE_PREFIX}" \
+    --jars-s3-prefix "s3://${BUCKET}/jars/emr-7.8.0" \
+    --overall-budget-scope "experiment:${RUN_ID}" \
+    --overall-budget-usd "${MAX_COMPUTE_USD}" \
+    "${WATCHDOG_ARGS[@]}" | tee "${OUT_DIR}/stream_e05_restart.json"
+
+make replay-run BUCKET="${BUCKET}" AWS_REGION="${AWS_REGION}" \
+    START="${START_DATE}T00" END="${START_DATE}T00" \
+    EXTRA_ARGS="--bootstrap-servers ${KAFKA_PRIVATE_IP}:${KAFKA_PRIVATE_PORT} --topic wiki.pageviews.${RUN_ID} --rate-limit 200 --max-events 20000 --run-id ${RUN_ID}-e05 --manifest-out ${OUT_DIR}/replay_e05.json"
+
+sleep 25
+T_CAUGHT_UP=$(date +%s)
+RECOVERY_SEC=$(( T_CAUGHT_UP - T_FAULT ))
+
+"${PYTHON_BIN}" scripts/stream_emr_controller.py \
+    --ledger-path "${BUDGET_LEDGER_PATH}" \
+    stop --session-id "${STREAM_SESSION_ID}-e05-recover" \
     --region "${AWS_REGION}" "${PROFILE_ARGS[@]}" --stop-app | tee "${OUT_DIR}/stream_stop.json"
 
-# 7. C5 ClickHouse load, E01 Raw-vs-Preagg & Same-Engine, Q04 query suite, A04 sensitivity, SVG charts
+make spark-verify-stream BUCKET="${BUCKET}" AWS_REGION="${AWS_REGION}" \
+    CATALOG_TYPE=hadoop WAREHOUSE_PREFIX="${STREAM_WAREHOUSE_PREFIX}" \
+    CHECKPOINT_NAME="${RUN_ID}" \
+    EXTRA_ARGS="--recovery-seconds ${RECOVERY_SEC} --skip-checkpoint-parity --events-table lakehouse.streaming.pageviews_events --completions-table lakehouse.streaming.replay_completions" \
+    | tee "${OUT_DIR}/e05_verify_stream.md"
+
+# 7. C5 ClickHouse load, E01 Raw-vs-Preagg & Same-Engine, Q04 query suite, A04 sensitivity, event logs, SVG charts
 make serving-up
 sleep 10
 make serving-load BUCKET="${BUCKET}" AWS_REGION="${AWS_REGION}" \
@@ -284,6 +321,11 @@ make serving-bench BUCKET="${BUCKET}" AWS_REGION="${AWS_REGION}" \
     EXTRA_ARGS="--mode all --output-json /tmp/e01_raw_vs_preagg.json" | tee "${OUT_DIR}/raw_vs_preagg.md"
 make serving-queries START_DATE="${START_DATE}" END_DATE="${END_DATE}" | tee "${OUT_DIR}/query_suite.md"
 make serving-sensitivity EXTRA_ARGS="--output-json ${OUT_DIR}/sensitivity.json --output-csv ${OUT_DIR}/sensitivity.csv"
+"${PYTHON_BIN}" scripts/parse_spark_event_logs.py \
+    --input "s3://${BUCKET}/emr-logs/${RUN_ID}/" \
+    --region "${AWS_REGION}" "${PROFILE_ARGS[@]}" \
+    --out-json "${OUT_DIR}/spark_event_logs_analysis.json" \
+    --out-md "${OUT_DIR}/spark_event_logs_analysis.md" || true
 "${PYTHON_BIN}" scripts/plot_experiment_charts.py --results-dir "${OUT_DIR}" --out-dir "${OUT_DIR}/charts"
 
 echo "=== [$(date -u +%FT%TZ)] Completed one-shot cloud suite RUN_ID=${RUN_ID} ==="
