@@ -10,7 +10,9 @@ COPY serving/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY processing/common/ ./processing/common/
-COPY serving/load_clickhouse.py serving/benchmark_raw_vs_preagg.py serving/dashboard.py ./
+COPY serving/queries/ ./serving/queries/
+COPY serving/migrations.py serving/load_clickhouse.py serving/stream_publisher.py serving/benchmark_raw_vs_preagg.py serving/run_query_suite.py serving/analyze_burst_sensitivity.py serving/dashboard.py ./
+COPY serving/migrations.py serving/benchmark_raw_vs_preagg.py ./serving/
 
 RUN useradd --create-home --uid 1000 appuser
 USER appuser
