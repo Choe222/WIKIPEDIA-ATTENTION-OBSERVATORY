@@ -4,10 +4,13 @@ import argparse
 import json
 import logging
 from pathlib import Path
+import random
 import re
 import sys
+import time
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Callable, TypeVar
+import uuid
 
 from pyspark import StorageLevel
 from pyspark.sql import DataFrame, SparkSession, functions as F, types as T
@@ -139,6 +142,7 @@ def create_spark_session(
             "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions",
         )
         .config("spark.sql.catalog.lakehouse", "org.apache.iceberg.spark.SparkCatalog")
+        .config("spark.sql.catalog.lakehouse.cache-enabled", "false")
         .config("spark.sql.sources.partitionOverwriteMode", "dynamic")
     )
     if catalog_type == "glue":
@@ -275,30 +279,257 @@ def transform_raw_to_silver(spark: SparkSession, input_paths: list[str]) -> Data
     return silver_df
 
 
-def write_silver_hours_atomically(
-    silver_df: DataFrame, table_name: str, start: datetime, end: datetime
-) -> None:
-    """Atomically replace only [start, end] hours in the Silver table.
+_T = TypeVar("_T")
 
-    Unlike `overwritePartitions()`, which replaces entire UTC day partitions and wipes
-    the remaining 23 hours on a single-hour rerun, Iceberg's conditional `overwrite(cond)`
-    replaces strictly the exact hourly slice (including removing disappeared keys).
+SILVER_TBLPROPERTIES: dict[str, str] = {
+    "format-version": "2",
+    "write.format.default": "parquet",
+    "write.parquet.compression-codec": "zstd",
+    "write.delete.mode": "copy-on-write",
+    "write.update.mode": "copy-on-write",
+    "write.merge.mode": "copy-on-write",
+}
+
+_CONCURRENCY_ERROR_MARKERS: tuple[str, ...] = (
+    "CommitFailedException",
+    "ValidationException",
+    "concurrent",
+    "Cannot commit",
+    "branch main has changed",
+    "Found conflicting files",
+    "Failed to commit",
+)
+
+
+def _normalize_utc_hour(dt: datetime) -> datetime:
+    dt_utc = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    return dt_utc.replace(minute=0, second=0, microsecond=0)
+
+
+def _is_iceberg_concurrency_conflict(exc: BaseException) -> bool:
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        text = f"{type(cur).__name__}: {cur}".lower()
+        if any(marker.lower() in text for marker in _CONCURRENCY_ERROR_MARKERS):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def run_with_iceberg_retry(
+    fn: Callable[[], _T],
+    max_retries: int = 3,
+    base_delay: float = 0.5,
+) -> _T:
+    """Execute an Iceberg write with bounded jittered exponential backoff on commit conflicts."""
+    attempt = 0
+    while True:
+        try:
+            return fn()
+        except Exception as exc:
+            if attempt >= max_retries or not _is_iceberg_concurrency_conflict(exc):
+                raise
+            delay = base_delay * (2**attempt) + random.uniform(0.0, 0.25)
+            logger.warning(
+                "Iceberg commit conflict on attempt %d/%d (%s); retrying in %.2fs",
+                attempt + 1,
+                max_retries + 1,
+                type(exc).__name__,
+                delay,
+            )
+            time.sleep(delay)
+            attempt += 1
+
+
+def build_silver_hour_predicate(
+    start: datetime,
+    end: datetime,
+    processed_hours: list[datetime] | None = None,
+    column: str = "target.event_hour",
+) -> str:
+    """Build an explicit UTC SQL predicate scoping writes/deletes strictly to processed hours.
+
+    When `processed_hours` covers the contiguous `[start, end]` range, emits a range predicate.
+    When `processed_hours` is a strict subset (e.g., `--allow-partial` with missing middle hours),
+    emits an explicit `IN (TIMESTAMP '...', ...)` list so missing middle hours are never wiped.
     """
-    hour_cond = (F.col("event_hour") >= F.lit(start)) & (
-        F.col("event_hour") <= F.lit(end)
+    start_utc = _normalize_utc_hour(start)
+    end_utc = _normalize_utc_hour(end)
+    if end_utc < start_utc:
+        raise ValueError(f"end ({end_utc}) must be >= start ({start_utc})")
+
+    expected_hours: list[datetime] = []
+    cur = start_utc
+    while cur <= end_utc:
+        expected_hours.append(cur)
+        cur += timedelta(hours=1)
+
+    if processed_hours is None:
+        target_hours = expected_hours
+    else:
+        target_hours = sorted({_normalize_utc_hour(h) for h in processed_hours})
+        if not target_hours:
+            raise ValueError("processed_hours must not be empty")
+
+    if target_hours == expected_hours:
+        start_sql = start_utc.strftime("%Y-%m-%d %H:%M:%S")
+        end_sql = end_utc.strftime("%Y-%m-%d %H:%M:%S")
+        return f"{column} >= TIMESTAMP '{start_sql}' AND {column} <= TIMESTAMP '{end_sql}'"
+
+    literals = ", ".join(f"TIMESTAMP '{h.strftime('%Y-%m-%d %H:%M:%S')}'" for h in target_hours)
+    return f"{column} IN ({literals})"
+
+
+def extract_hour_from_raw_path(raw_path: str) -> datetime | None:
+    """Extract the UTC hour datetime from a raw Wikimedia pageview path."""
+    m = re.search(r"pageviews-(\d{8}-\d{2})0000\.gz", raw_path)
+    if not m:
+        return None
+    return datetime.strptime(m.group(1), "%Y%m%d-%H").replace(tzinfo=timezone.utc)
+
+
+def write_text_hadoop_fs(spark: SparkSession, uri: str, content: str) -> None:
+    """Write UTF-8 text atomically to S3/S3A or local FS via Spark's Hadoop FileSystem."""
+    jvm = spark._jvm
+    hconf = spark._jsc.hadoopConfiguration()
+    path = jvm.org.apache.hadoop.fs.Path(uri)
+    fs = path.getFileSystem(hconf)
+    parent = path.getParent()
+    if parent is not None and not fs.exists(parent):
+        fs.mkdirs(parent)
+    out = fs.create(path, True)
+    try:
+        out.write(content.encode("utf-8"))
+    finally:
+        out.close()
+
+
+def build_hourly_coverage_records(
+    existing_hour_paths: dict[datetime, str],
+    raw_counts_by_hour: dict[datetime, tuple[int, int]],
+    written_rows_by_hour: dict[datetime, int],
+    table_name: str,
+    updated_at: str | None = None,
+) -> list[dict[str, Any]]:
+    """Build per-hour Silver coverage records (`covered` vs `zero_view`) per §2.13."""
+    ts_str = updated_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    records: list[dict[str, Any]] = []
+    for hour_dt in sorted(existing_hour_paths):
+        norm_hour = _normalize_utc_hour(hour_dt)
+        total_raw, corrupt_raw = raw_counts_by_hour.get(norm_hour, (0, 0))
+        written_rows = int(written_rows_by_hour.get(norm_hour, 0))
+        records.append(
+            {
+                "schema_version": 1,
+                "event_hour": norm_hour.strftime("%Y-%m-%dT%H:00:00Z"),
+                "status": "covered" if written_rows > 0 else "zero_view",
+                "raw_path": existing_hour_paths[hour_dt],
+                "total_raw_rows": int(total_raw),
+                "corrupt_rows": int(corrupt_raw),
+                "written_rows": written_rows,
+                "table": table_name,
+                "updated_at": ts_str,
+            }
+        )
+    return records
+
+
+def write_hourly_coverage_markers(
+    spark: SparkSession | None,
+    coverage_dir: str,
+    records: list[dict[str, Any]],
+) -> list[str]:
+    """Persist per-hour Silver coverage markers to local disk or Hadoop FS (S3/S3A/file)."""
+    if not coverage_dir or not records:
+        return []
+    written_uris: list[str] = []
+    base = coverage_dir.rstrip("/")
+    is_uri = "://" in base
+    for rec in records:
+        hour_key = rec["event_hour"][:13]  # YYYY-MM-DDTHH
+        payload = json.dumps(rec, indent=2, sort_keys=True)
+        if not is_uri:
+            target = Path(base) / f"{hour_key}.json"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+            tmp.write_text(payload, encoding="utf-8")
+            tmp.replace(target)
+            written_uris.append(str(target))
+        else:
+            if spark is None:
+                raise ValueError("spark session is required to write URI coverage markers")
+            uri = f"{base}/{hour_key}.json"
+            write_text_hadoop_fs(spark, uri, payload)
+            written_uris.append(uri)
+    return written_uris
+
+
+def write_silver_hours_atomically(
+    silver_df: DataFrame,
+    table_name: str,
+    start: datetime,
+    end: datetime,
+    processed_hours: list[datetime] | None = None,
+    max_retries: int = 3,
+) -> None:
+    """Atomically replace strictly `processed_hours` (or `[start, end]`) in a single Iceberg commit.
+
+    Uses Iceberg v2 copy-on-write row-level DML (`MERGE INTO` or single `DELETE FROM` when empty)
+    so compacted multi-hour Parquet files are safely rewritten without partial-file filter errors
+    and without splitting DELETE + INSERT across two snapshots.
+    """
+    spark = silver_df.sparkSession
+    if silver_df.isEmpty():
+        delete_pred = build_silver_hour_predicate(
+            start, end, processed_hours=processed_hours, column="event_hour"
+        )
+        run_with_iceberg_retry(
+            lambda: spark.sql(f"DELETE FROM {table_name} WHERE {delete_pred}"),
+            max_retries=max_retries,
+        )
+        return
+
+    merge_pred = build_silver_hour_predicate(
+        start, end, processed_hours=processed_hours, column="target.event_hour"
     )
-    (
-        silver_df.sortWithinPartitions("language", "page_title")
-        .writeTo(table_name)
-        .overwrite(hour_cond)
-    )
+    stage_view = f"_silver_stage_{uuid.uuid4().hex}"
+    staged = silver_df.sortWithinPartitions("language", "page_title")
+    staged.createOrReplaceTempView(stage_view)
+    try:
+        merge_sql = f"""
+        MERGE INTO {table_name} AS target
+        USING {stage_view} AS source
+        ON target.event_hour = source.event_hour
+           AND target.language = source.language
+           AND target.platform = source.platform
+           AND target.page_title = source.page_title
+        WHEN MATCHED THEN UPDATE SET
+            target.view_count = source.view_count,
+            target.ingested_at = source.ingested_at
+        WHEN NOT MATCHED THEN INSERT (
+            event_hour, language, platform, page_title, view_count, ingested_at
+        ) VALUES (
+            source.event_hour, source.language, source.platform, source.page_title,
+            source.view_count, source.ingested_at
+        )
+        WHEN NOT MATCHED BY SOURCE
+            AND {merge_pred}
+            THEN DELETE
+        """
+        run_with_iceberg_retry(lambda: spark.sql(merge_sql), max_retries=max_retries)
+    finally:
+        spark.catalog.dropTempView(stage_view)
 
 
 def ensure_silver_table(
     spark: SparkSession, table_name: str, partition_layout: str
 ) -> None:
-    """Create the Iceberg namespace and Silver table if they do not exist."""
-    spark.sql("CREATE NAMESPACE IF NOT EXISTS lakehouse.silver")
+    """Create the Iceberg namespace and Silver table with copy-on-write v2 properties."""
+    parts = table_name.split(".")
+    namespace = ".".join(parts[:-1]) if len(parts) >= 2 else "lakehouse.silver"
+    spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {namespace}")
 
     if partition_layout == "day_lang":
         partition_clause = "PARTITIONED BY (days(event_hour), language)"
@@ -307,6 +538,9 @@ def ensure_silver_table(
     else:
         raise ValueError(f"Unsupported partition layout: {partition_layout}")
 
+    props_sql = ",\n            ".join(
+        f"'{k}' = '{v}'" for k, v in SILVER_TBLPROPERTIES.items()
+    )
     spark.sql(
         f"""
         CREATE TABLE IF NOT EXISTS {table_name} (
@@ -320,12 +554,11 @@ def ensure_silver_table(
         USING iceberg
         {partition_clause}
         TBLPROPERTIES (
-            'format-version' = '2',
-            'write.format.default' = 'parquet',
-            'write.parquet.compression-codec' = 'zstd'
+            {props_sql}
         )
         """
     )
+    spark.sql(f"ALTER TABLE {table_name} SET TBLPROPERTIES ({props_sql})")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -374,6 +607,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="",
         help="Optional local JSON path for Silver coverage & quality summary",
     )
+    parser.add_argument(
+        "--coverage-dir",
+        default="",
+        help="Optional override directory/URI for per-hour Silver coverage markers "
+        "(default: {warehouse_root}/manifests/silver/hourly_coverage)",
+    )
     return parser.parse_args(argv)
 
 
@@ -387,6 +626,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     scheme = "s3" if args.catalog_type == "glue" else "s3a"
+    warehouse_root = f"{scheme}://{args.bucket}/{args.warehouse_prefix}"
+    coverage_dir = args.coverage_dir or f"{warehouse_root.rstrip('/')}/manifests/silver/hourly_coverage"
     candidate_paths = build_input_paths(args.bucket, args.start, args.end, scheme=scheme)
 
     spark = create_spark_session(
@@ -395,6 +636,7 @@ def main(argv: list[str] | None = None) -> int:
         app_name="wiki-obs-silver-pageviews",
         catalog_type=args.catalog_type,
         warehouse_prefix=args.warehouse_prefix,
+        warehouse_uri=warehouse_root,
     )
     staged_df = None
     try:
@@ -412,6 +654,13 @@ def main(argv: list[str] | None = None) -> int:
                 args.table,
             )
             return 3
+
+        existing_hour_paths: dict[datetime, str] = {}
+        for p in input_paths:
+            hr = extract_hour_from_raw_path(p)
+            if hr is not None:
+                existing_hour_paths[hr] = p
+        processed_hours = sorted(existing_hour_paths.keys())
 
         logger.info("Processing %d/%d hourly raw file(s) into %s", len(input_paths), len(candidate_paths), args.table)
         ensure_silver_table(spark, args.table, args.partition_layout)
@@ -434,16 +683,57 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 4
 
-        write_silver_hours_atomically(silver_df, args.table, args.start, args.end)
+        write_silver_hours_atomically(
+            silver_df,
+            args.table,
+            args.start,
+            args.end,
+            processed_hours=processed_hours or None,
+        )
 
-        row_count = (
-            spark.table(args.table)
-            .filter(
+        raw_counts_by_hour: dict[datetime, tuple[int, int]] = {}
+        for r in (
+            staged_df.filter(F.col("event_hour").isNotNull())
+            .groupBy("event_hour")
+            .agg(
+                F.count("*").alias("total_raw"),
+                F.coalesce(
+                    F.sum(F.when(F.col("is_corrupt"), F.lit(1)).otherwise(F.lit(0))),
+                    F.lit(0),
+                ).alias("corrupt_raw"),
+            )
+            .collect()
+        ):
+            raw_counts_by_hour[_normalize_utc_hour(r.event_hour)] = (
+                int(r.total_raw),
+                int(r.corrupt_raw),
+            )
+
+        target_filtered = (
+            spark.table(args.table).filter(
+                F.col("event_hour").isin(*[F.lit(h) for h in processed_hours])
+            )
+            if processed_hours
+            else spark.table(args.table).filter(
                 (F.col("event_hour") >= F.lit(args.start))
                 & (F.col("event_hour") <= F.lit(args.end))
             )
-            .count()
         )
+        written_rows_by_hour: dict[datetime, int] = {}
+        row_count = 0
+        for r in target_filtered.groupBy("event_hour").agg(F.count("*").alias("cnt")).collect():
+            cnt = int(r.cnt)
+            written_rows_by_hour[_normalize_utc_hour(r.event_hour)] = cnt
+            row_count += cnt
+
+        coverage_records = build_hourly_coverage_records(
+            existing_hour_paths=existing_hour_paths,
+            raw_counts_by_hour=raw_counts_by_hour,
+            written_rows_by_hour=written_rows_by_hour,
+            table_name=args.table,
+        )
+        coverage_uris = write_hourly_coverage_markers(spark, coverage_dir, coverage_records)
+
         summary = {
             "table": args.table,
             "start_hour": args.start.strftime("%Y-%m-%dT%H:00:00Z"),
@@ -451,7 +741,10 @@ def main(argv: list[str] | None = None) -> int:
             "requested_hours": len(candidate_paths),
             "existing_hours": len(input_paths),
             "missing_hours": len(missing_paths),
+            "processed_hours": [h.strftime("%Y-%m-%dT%H:00:00Z") for h in processed_hours],
             "coverage_status": "complete" if not missing_paths else "partial",
+            "coverage_dir": coverage_dir,
+            "coverage_markers": coverage_uris,
             "written_rows": row_count,
             **quality,
         }
