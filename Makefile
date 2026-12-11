@@ -21,6 +21,7 @@ CATALOG_TYPE     ?= hadoop
 WAREHOUSE_PREFIX ?= iceberg-warehouse
 
 CONTAINER_RT ?= docker
+PYTHON_BIN   ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
 AWS_CLI_VER  := 2.43.2
 TF_VER       := 1.17.3
 
@@ -47,7 +48,9 @@ TF_RUN = $(CONTAINER_RT) run --rm -it $(USER_FLAGS) \
         tf-init tf-fmt tf-validate tf-plan tf-apply tf-destroy ingest-build ingest-run \
         spark-build spark-silver spark-gold spark-maintenance spark-bench-layout spark-verify-stream \
         stream-up stream-down stream-reset replay-build replay-run spark-stream \
-        serving-build serving-up serving-down serving-reset serving-load serving-bench serving-ui pull-results test
+        serving-build serving-up serving-down serving-reset serving-load serving-bench serving-ui \
+        hourly-emr hourly-local ch-migrate pull-results test test-local test-local-build \
+        cloud-preflight stream-emr-start stream-emr-status stream-emr-stop experiment-plan
 
 aws-configure:
 	mkdir -p $(AWS_DIR) && chmod 700 $(AWS_DIR)
@@ -300,5 +303,129 @@ spark-verify-stream:
 		--checkpoint-name $(CHECKPOINT_NAME) \
 		$(EXTRA_ARGS)
 
+EMR_WAREHOUSE_PREFIX ?= iceberg-warehouse-glue
+
+hourly-emr:
+	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is required (set in local .env or pass BUCKET=...)" >&2; exit 1)
+	@test -n "$(APP_ID)" || (echo "ERROR: APP_ID is required for hourly-emr (refusing to fall back to local Spark)" >&2; exit 1)
+	@test -n "$(EXECUTION_ROLE_ARN)" || (echo "ERROR: EXECUTION_ROLE_ARN is required for hourly-emr" >&2; exit 1)
+	EXECUTION_BACKEND=emr_serverless \
+	CATALOG_TYPE=glue \
+	WAREHOUSE_PREFIX="$(EMR_WAREHOUSE_PREFIX)" \
+	BUCKET="$(BUCKET)" \
+	AWS_REGION="$(AWS_REGION)" \
+	APP_ID="$(APP_ID)" \
+	EXECUTION_ROLE_ARN="$(EXECUTION_ROLE_ARN)" \
+	bash scripts/run_hourly_pipeline.sh $(EXTRA_ARGS)
+
+hourly-local:
+	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is required (set in local .env or pass BUCKET=...)" >&2; exit 1)
+	EXECUTION_BACKEND=local_spark \
+	CATALOG_TYPE="$(CATALOG_TYPE)" \
+	WAREHOUSE_PREFIX="$(WAREHOUSE_PREFIX)" \
+	BUCKET="$(BUCKET)" \
+	AWS_REGION="$(AWS_REGION)" \
+	bash scripts/run_hourly_pipeline.sh $(EXTRA_ARGS)
+
+ch-migrate:
+	$(CONTAINER_RT) run --rm --network $(SERVING_NET) $(USER_FLAGS) \
+		-e CH_HOST="$(or $(CH_HOST),clickhouse)" \
+		-e CH_PORT="$(or $(CH_PORT),8123)" \
+		-e CH_DB="$(or $(CH_DB),wiki_obs)" \
+		-e CH_USER="$(or $(CH_USER),wiki_obs)" \
+		-e CH_PASSWORD="$(CH_PASSWORD)" \
+		$(SERVING_IMG) \
+		python migrations.py --database "$(or $(CH_DB),wiki_obs)" $(EXTRA_ARGS)
+
 test:
 	pytest -v tests/
+
+test-local-build:
+	bash scripts/run_local_tests.sh --rebuild --build-only
+
+test-local:
+	bash scripts/run_local_tests.sh
+
+cloud-preflight:
+	$(PYTHON_BIN) scripts/cloud_preflight.py $(EXTRA_ARGS)
+
+stream-emr-start:
+	@test -n "$(SESSION_ID)" || (echo "ERROR: SESSION_ID is required" >&2; exit 1)
+	@test -n "$(CHECKPOINT_NAME)" || (echo "ERROR: CHECKPOINT_NAME is required" >&2; exit 1)
+	@test -n "$(TOPIC)" || (echo "ERROR: TOPIC is required" >&2; exit 1)
+	@test -n "$(BOOTSTRAP_SERVERS)" || (echo "ERROR: BOOTSTRAP_SERVERS is required" >&2; exit 1)
+	@test -n "$(DEADLINE_MINUTES)" || (echo "ERROR: DEADLINE_MINUTES is required" >&2; exit 1)
+	@test -n "$(MAX_COMPUTE_USD)" || (echo "ERROR: MAX_COMPUTE_USD is required" >&2; exit 1)
+	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is required" >&2; exit 1)
+	@test -n "$(APP_ID)" || (echo "ERROR: APP_ID is required" >&2; exit 1)
+	@test -n "$(EXECUTION_ROLE_ARN)" || (echo "ERROR: EXECUTION_ROLE_ARN is required" >&2; exit 1)
+	$(PYTHON_BIN) scripts/stream_emr_controller.py start \
+		--session-id "$(SESSION_ID)" \
+		--checkpoint-name "$(CHECKPOINT_NAME)" \
+		--topic "$(TOPIC)" \
+		--bootstrap-servers "$(BOOTSTRAP_SERVERS)" \
+		--deadline-minutes "$(DEADLINE_MINUTES)" \
+		--max-compute-usd "$(MAX_COMPUTE_USD)" \
+		--bucket "$(BUCKET)" \
+		--region "$(AWS_REGION)" \
+		--profile "$(AWS_PROFILE)" \
+		--app-id "$(APP_ID)" \
+		--execution-role-arn "$(EXECUTION_ROLE_ARN)" \
+		--warehouse-prefix "$(EMR_WAREHOUSE_PREFIX)" \
+		$(EXTRA_ARGS)
+
+stream-emr-status:
+	@test -n "$(SESSION_ID)" || (echo "ERROR: SESSION_ID is required" >&2; exit 1)
+	$(PYTHON_BIN) scripts/stream_emr_controller.py status \
+		--session-id "$(SESSION_ID)" \
+		--region "$(AWS_REGION)" \
+		--profile "$(AWS_PROFILE)" \
+		$(EXTRA_ARGS)
+
+stream-emr-stop:
+	@test -n "$(SESSION_ID)" || (echo "ERROR: SESSION_ID is required" >&2; exit 1)
+	$(PYTHON_BIN) scripts/stream_emr_controller.py stop \
+		--session-id "$(SESSION_ID)" \
+		--region "$(AWS_REGION)" \
+		--profile "$(AWS_PROFILE)" \
+		$(EXTRA_ARGS)
+
+experiment-plan:
+	@test -n "$(BUDGET_USD)" || (echo "ERROR: BUDGET_USD is required (never auto-assumed)" >&2; exit 1)
+	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is required" >&2; exit 1)
+	@test -n "$(START_DATE)" || (echo "ERROR: START_DATE is required" >&2; exit 1)
+	@test -n "$(END_DATE)" || (echo "ERROR: END_DATE is required" >&2; exit 1)
+	$(PYTHON_BIN) scripts/experiment_plan.py \
+		--budget-usd "$(BUDGET_USD)" \
+		--bucket "$(BUCKET)" \
+		--start-date "$(START_DATE)" \
+		--end-date "$(END_DATE)" \
+		$(EXTRA_ARGS)
+
+serving-queries:
+	@test -n "$(START_DATE)" || (echo "ERROR: START_DATE is required" >&2; exit 1)
+	@test -n "$(END_DATE)" || (echo "ERROR: END_DATE is required" >&2; exit 1)
+	$(CONTAINER_RT) run --rm --network $(SERVING_NET) $(USER_FLAGS) \
+		-e CH_HOST="$(or $(CH_HOST),clickhouse)" \
+		-e CH_PORT="$(or $(CH_PORT),8123)" \
+		-e CH_DB="$(or $(CH_DB),wiki_obs)" \
+		-e CH_USER="$(or $(CH_USER),wiki_obs)" \
+		-e CH_PASSWORD="$(CH_PASSWORD)" \
+		$(SERVING_IMG) \
+		python run_query_suite.py \
+		--start-date "$(START_DATE)" \
+		--end-date "$(END_DATE)" \
+		$(EXTRA_ARGS)
+
+serving-sensitivity:
+	$(PYTHON_BIN) serving/analyze_burst_sensitivity.py --fixture-demo $(EXTRA_ARGS)
+
+plot-charts:
+	@test -n "$(RESULTS_DIR)" || (echo "ERROR: RESULTS_DIR is required" >&2; exit 1)
+	$(PYTHON_BIN) scripts/plot_experiment_charts.py \
+		--results-dir "$(RESULTS_DIR)" \
+		--out-dir "$(or $(OUT_DIR),$(RESULTS_DIR)/charts)" \
+		$(EXTRA_ARGS)
+
+stream-emr-bench:
+	$(PYTHON_BIN) scripts/run_emr_stream_experiments.py $(EXTRA_ARGS)

@@ -1,0 +1,9 @@
+FROM wiki-obs-spark:0.1
+
+USER root
+
+RUN pip3 install --no-cache-dir "pytest>=7.4,<9.0"
+
+ENV PYTHONPATH=/opt/spark/python:/opt/spark/python/lib/py4j-0.10.9.7-src.zip:/workspace
+
+USER appuser

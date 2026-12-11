@@ -1,0 +1,9 @@
+FROM wiki-obs-serving:0.1
+
+USER root
+
+RUN pip install --no-cache-dir "pytest>=8.0,<10.0"
+
+ENV PYTHONPATH=/workspace
+
+USER appuser
