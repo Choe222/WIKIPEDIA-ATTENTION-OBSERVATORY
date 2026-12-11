@@ -23,6 +23,8 @@ provider "aws" {
       Project   = "wiki-obs"
       ManagedBy = "terraform"
       Layer     = "distributed-emr"
+      Owner     = var.owner
+      ExpiresAt = var.expires_at
     }
   }
 }
@@ -30,6 +32,16 @@ provider "aws" {
 variable "aws_region" {
   type    = string
   default = "ap-southeast-2"
+}
+
+variable "owner" {
+  type    = string
+  default = "wiki-obs"
+}
+
+variable "expires_at" {
+  type    = string
+  default = "session"
 }
 
 variable "app_name" {
@@ -45,6 +57,21 @@ variable "release_label" {
 variable "execution_role_name" {
   type    = string
   default = "wiki-obs-emr-execution-role"
+}
+
+variable "batch_max_cpu" {
+  type    = string
+  default = "20 vCPU"
+}
+
+variable "batch_max_memory" {
+  type    = string
+  default = "80 GB"
+}
+
+variable "batch_max_disk" {
+  type    = string
+  default = "200 GB"
 }
 
 data "aws_caller_identity" "current" {}
@@ -64,9 +91,9 @@ resource "aws_emrserverless_application" "spark" {
   architecture  = "ARM64"
 
   maximum_capacity {
-    cpu    = "72 vCPU"
-    memory = "288 GB"
-    disk   = "1500 GB"
+    cpu    = var.batch_max_cpu
+    memory = var.batch_max_memory
+    disk   = var.batch_max_disk
   }
 
   auto_start_configuration {
