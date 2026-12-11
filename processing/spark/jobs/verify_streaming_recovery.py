@@ -32,6 +32,7 @@ def create_spark_session(
             "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions",
         )
         .config("spark.sql.catalog.lakehouse", "org.apache.iceberg.spark.SparkCatalog")
+        .config("spark.sql.catalog.lakehouse.cache-enabled", "false")
     )
     if catalog_type == "glue":
         warehouse_path = warehouse_uri or f"s3://{bucket}/{warehouse_prefix}"
@@ -87,6 +88,7 @@ def evaluate_recovery_assertions(
     expected_total_views: int | None = None,
     expected_distinct_hours: int | None = None,
     require_offsets_match_commits: bool = True,
+    events_reconciliation: dict[str, Any] | None = None,
 ) -> list[str]:
     """Return a list of verification failure reasons (empty list == PASS)."""
     failures: list[str] = []
@@ -121,7 +123,117 @@ def evaluate_recovery_assertions(
                 f"checkpoint offsets != commits (uncommitted micro-batches): "
                 f"offsets={offset_ids} commits={commit_ids}"
             )
+    if events_reconciliation is not None:
+        mismatched_keys = int(events_reconciliation.get("mismatched_keys", 0))
+        events_total_views = int(events_reconciliation.get("events_total_views", 0))
+        events_distinct_keys = int(events_reconciliation.get("events_distinct_keys", 0))
+        if mismatched_keys > 0:
+            failures.append(
+                f"events_table reconciliation mismatch: {mismatched_keys} key(s) differ "
+                "between authoritative events_table sums and target table"
+            )
+        if events_total_views != total_views:
+            failures.append(
+                f"events_table total_views mismatch: events={events_total_views} target={total_views}"
+            )
+        if events_distinct_keys != distinct_keys:
+            failures.append(
+                f"events_table distinct_keys mismatch: events={events_distinct_keys} target={distinct_keys}"
+            )
     return failures
+
+
+def compute_events_reconciliation(
+    spark: SparkSession,
+    target_table: str,
+    events_table: str,
+    key_cols: list[str],
+    completions_table: str | None = None,
+) -> dict[str, Any]:
+    """Reconcile authoritative source_version sums in `events_table` against `target_table`."""
+    from pyspark.sql import Window
+
+    events_df = spark.table(events_table)
+    if completions_table:
+        from processing.spark.jobs.stream_pageviews import (
+            EMPTY_CANONICAL_CHECKSUM,
+            compute_spark_canonical_checksum,
+        )
+
+        comp_rank = Window.partitionBy("event_hour", "source_version").orderBy(
+            F.col("source_revision").desc(), F.col("emitted_at").desc()
+        )
+        comp_df = (
+            spark.table(completions_table)
+            .withColumn("_rn", F.row_number().over(comp_rank))
+            .filter(F.col("_rn") == 1)
+            .select(
+                "event_hour",
+                "source_version",
+                "source_revision",
+                "expected_record_count",
+                "expected_total_views",
+                "canonical_checksum",
+            )
+        )
+        obs_df = compute_spark_canonical_checksum(events_df, group_cols=("event_hour", "source_version"))
+        auth_rank = Window.partitionBy("event_hour").orderBy(
+            F.col("source_revision").desc(), F.col("source_version").desc()
+        )
+        authoritative_versions = (
+            comp_df.join(obs_df, on=["event_hour", "source_version"], how="left")
+            .filter(
+                (F.coalesce(F.col("observed_record_count"), F.lit(0).cast("bigint")) == F.col("expected_record_count"))
+                & (F.coalesce(F.col("observed_total_views"), F.lit(0).cast("bigint")) == F.col("expected_total_views"))
+                & (
+                    F.coalesce(F.col("observed_checksum"), F.lit(EMPTY_CANONICAL_CHECKSUM))
+                    == F.lower(F.col("canonical_checksum"))
+                )
+            )
+            .withColumn("rn", F.row_number().over(auth_rank))
+            .filter(F.col("rn") == 1)
+            .select("event_hour", "source_version")
+        )
+    else:
+        version_rank_win = Window.partitionBy("event_hour").orderBy(
+            F.col("max_emitted_at").desc(), F.col("source_version").desc()
+        )
+        authoritative_versions = (
+            events_df.groupBy("event_hour", "source_version")
+            .agg(F.max("source_emitted_at").alias("max_emitted_at"))
+            .withColumn("rn", F.row_number().over(version_rank_win))
+            .filter(F.col("rn") == 1)
+            .select("event_hour", "source_version")
+        )
+
+    expected_df = (
+        events_df.join(authoritative_versions, on=["event_hour", "source_version"], how="inner")
+        .groupBy(*key_cols)
+        .agg(F.sum("view_count").alias("events_view_count"))
+    )
+    events_agg = expected_df.agg(
+        F.count("*").alias("events_distinct_keys"),
+        F.coalesce(F.sum("events_view_count"), F.lit(0)).alias("events_total_views"),
+    ).collect()[0]
+
+    target_df = spark.table(target_table).select(
+        *key_cols, F.col("view_count").alias("target_view_count")
+    )
+    mismatched_keys = (
+        expected_df.join(target_df, on=key_cols, how="full_outer")
+        .filter(
+            F.coalesce(F.col("events_view_count"), F.lit(-1))
+            != F.coalesce(F.col("target_view_count"), F.lit(-1))
+        )
+        .count()
+    )
+
+    return {
+        "events_table": events_table,
+        "events_distinct_keys": int(events_agg.events_distinct_keys),
+        "events_total_views": int(events_agg.events_total_views),
+        "mismatched_keys": int(mismatched_keys),
+    }
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -180,6 +292,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Do not fail if checkpoint offsets != commits",
     )
+    parser.add_argument(
+        "--events-table",
+        default="",
+        help="Optional durable streaming events table to reconcile authoritative source_version sums against --table",
+    )
+    parser.add_argument(
+        "--completions-table",
+        default="",
+        help="Optional source completion manifest table for revision-ordered authoritative reconciliation",
+    )
     return parser.parse_args(argv)
 
 
@@ -192,6 +314,7 @@ def main(argv: list[str] | None = None) -> int:
         catalog_type=args.catalog_type,
         warehouse_prefix=args.warehouse_prefix,
     )
+    events_reconciliation: dict[str, Any] | None = None
     try:
         df = spark.table(args.table)
         key_cols = ["event_hour", "language", "page_title"]
@@ -207,6 +330,15 @@ def main(argv: list[str] | None = None) -> int:
             F.max("batch_id").alias("max_batch_id"),
             F.countDistinct("batch_id").alias("distinct_batches"),
         ).collect()[0]
+
+        if args.events_table:
+            events_reconciliation = compute_events_reconciliation(
+                spark=spark,
+                target_table=args.table,
+                events_table=args.events_table,
+                key_cols=key_cols,
+                completions_table=args.completions_table or None,
+            )
 
         ckpt_scheme = "s3" if args.catalog_type == "glue" else "s3a"
         ckpt_root = f"{ckpt_scheme}://{args.bucket}/checkpoints/stream_pageviews/{args.checkpoint_name}"
@@ -236,6 +368,11 @@ def main(argv: list[str] | None = None) -> int:
     print(f"| Batch ID Range | {row.min_batch_id}..{row.max_batch_id} ({int(row.distinct_batches)} distinct) |")
     print(f"| Checkpoint Offsets (`{args.checkpoint_name}`) | {offset_ids} |")
     print(f"| Checkpoint Commits (`{args.checkpoint_name}`) | {commit_ids} |")
+    if events_reconciliation is not None:
+        print(f"| Events Table | `{events_reconciliation['events_table']}` |")
+        print(f"| Events Distinct Keys | {events_reconciliation['events_distinct_keys']} |")
+        print(f"| Events Total Views | {events_reconciliation['events_total_views']} |")
+        print(f"| Events Mismatched Keys | {events_reconciliation['mismatched_keys']} |")
     print(f"| Measured Recovery Seconds | {args.recovery_seconds:.2f}s |")
 
     failures = evaluate_recovery_assertions(
@@ -246,6 +383,7 @@ def main(argv: list[str] | None = None) -> int:
         expected_total_views=args.expected_total_views,
         expected_distinct_hours=args.expected_distinct_hours,
         require_offsets_match_commits=not args.skip_checkpoint_parity,
+        events_reconciliation=events_reconciliation,
     )
     if failures:
         for reason in failures:
