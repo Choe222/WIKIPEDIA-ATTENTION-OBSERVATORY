@@ -1,0 +1,89 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "CoordinatorEmrControl",
+      "Effect": "Allow",
+      "Action": [
+        "emr-serverless:GetApplication",
+        "emr-serverless:ListApplications",
+        "emr-serverless:StartApplication",
+        "emr-serverless:StopApplication",
+        "emr-serverless:StartJobRun",
+        "emr-serverless:GetJobRun",
+        "emr-serverless:ListJobRuns",
+        "emr-serverless:CancelJobRun",
+        "emr-serverless:TagResource"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "CoordinatorPassEmrRoles",
+      "Effect": "Allow",
+      "Action": [
+        "iam:PassRole"
+      ],
+      "Resource": [
+        "arn:aws:iam::<ACCOUNT_ID>:role/wiki-obs-emr-execution-role",
+        "arn:aws:iam::<ACCOUNT_ID>:role/wiki-obs-emr-stream-execution-role",
+        "arn:aws:iam::<ACCOUNT_ID>:role/wiki-obs-*-watchdog-*"
+      ]
+    },
+    {
+      "Sid": "CoordinatorWatchdogSchedules",
+      "Effect": "Allow",
+      "Action": [
+        "scheduler:CreateSchedule",
+        "scheduler:DeleteSchedule",
+        "scheduler:GetSchedule",
+        "scheduler:ListSchedules"
+      ],
+      "Resource": [
+        "arn:aws:scheduler:ap-southeast-2:<ACCOUNT_ID>:schedule/default/wiki-obs-*"
+      ]
+    },
+    {
+      "Sid": "CoordinatorGlueCatalog",
+      "Effect": "Allow",
+      "Action": [
+        "glue:GetDatabase",
+        "glue:GetDatabases",
+        "glue:GetTable",
+        "glue:GetTables",
+        "glue:GetPartitions",
+        "glue:CreateTable",
+        "glue:UpdateTable",
+        "glue:DeleteTable"
+      ],
+      "Resource": [
+        "arn:aws:glue:ap-southeast-2:<ACCOUNT_ID>:catalog",
+        "arn:aws:glue:ap-southeast-2:<ACCOUNT_ID>:database/silver",
+        "arn:aws:glue:ap-southeast-2:<ACCOUNT_ID>:database/gold",
+        "arn:aws:glue:ap-southeast-2:<ACCOUNT_ID>:database/streaming",
+        "arn:aws:glue:ap-southeast-2:<ACCOUNT_ID>:table/silver/*",
+        "arn:aws:glue:ap-southeast-2:<ACCOUNT_ID>:table/gold/*",
+        "arn:aws:glue:ap-southeast-2:<ACCOUNT_ID>:table/streaming/*"
+      ]
+    },
+    {
+      "Sid": "CoordinatorLakehouseS3",
+      "Effect": "Allow",
+      "Action": [
+        "s3:ListBucket",
+        "s3:GetBucketLocation"
+      ],
+      "Resource": "arn:aws:s3:::wiki-obs-lakehouse-<ACCOUNT_ID>"
+    },
+    {
+      "Sid": "CoordinatorLakehouseObjects",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:PutObject",
+        "s3:DeleteObject",
+        "s3:AbortMultipartUpload"
+      ],
+      "Resource": "arn:aws:s3:::wiki-obs-lakehouse-<ACCOUNT_ID>/*"
+    }
+  ]
+}
