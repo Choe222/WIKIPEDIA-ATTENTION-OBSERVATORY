@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import gzip
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -144,12 +145,16 @@ def ingest_hour(
                 )
                 return {
                     "utc_hour": utc_hour,
+                    "source_url": url,
                     "s3_key": key,
                     "status": "domain_mismatch",
                     "requested_domains": requested_domains,
                     "existing_domains": existing_domains,
                     "total_rows": 0,
                     "kept_rows": 0,
+                    "raw_bytes": 0,
+                    "compressed_bytes": 0,
+                    "sha256": None,
                 }
             logger.warning(
                 "RE-INGEST on domain mismatch s3://%s/%s (%s -> %s)",
@@ -167,42 +172,57 @@ def ingest_hour(
                 logger.info("SKIP already exists (domains=%s): s3://%s/%s", existing_domains, bucket, key)
             return {
                 "utc_hour": utc_hour,
+                "source_url": url,
                 "s3_key": key,
                 "status": "skipped",
                 "requested_domains": requested_domains,
                 "existing_domains": existing_domains or None,
                 "total_rows": int(existing_meta.get("total_rows", 0)),
                 "kept_rows": int(existing_meta.get("kept_rows", 0)),
+                "raw_bytes": int(existing_meta.get("raw_bytes", 0)),
+                "compressed_bytes": int(existing_meta.get("compressed_bytes", 0)),
+                "sha256": existing_meta.get("sha256"),
             }
 
     if dry_run:
         logger.info("DRY-RUN would ingest %s -> s3://%s/%s", url, bucket, key)
         return {
             "utc_hour": utc_hour,
+            "source_url": url,
             "s3_key": key,
             "status": "dry_run",
             "requested_domains": requested_domains,
             "existing_domains": None,
             "total_rows": 0,
             "kept_rows": 0,
+            "raw_bytes": 0,
+            "compressed_bytes": 0,
+            "sha256": None,
         }
 
     logger.info("START streaming %s -> s3://%s/%s", url, bucket, key)
     started_at = time.monotonic()
     total_rows = 0
     kept_rows = 0
+    raw_bytes = 0
+    compressed_bytes = 0
+    sha256_hex: str | None = None
 
     with session.get(url, stream=True, timeout=(10, 120)) as response:
         if response.status_code == 404:
             logger.warning("MISSING upstream dump (404): %s", url)
             return {
                 "utc_hour": utc_hour,
+                "source_url": url,
                 "s3_key": key,
                 "status": "missing",
                 "requested_domains": requested_domains,
                 "existing_domains": None,
                 "total_rows": 0,
                 "kept_rows": 0,
+                "raw_bytes": 0,
+                "compressed_bytes": 0,
+                "sha256": None,
             }
         response.raise_for_status()
         response.raw.decode_content = False
@@ -218,6 +238,17 @@ def ingest_hour(
                     if space_idx != -1 and line[:space_idx] in target_domains:
                         gz_out.write(line)
                         kept_rows += 1
+                        raw_bytes += len(line)
+
+            compressed_bytes = int(buffer.tell())
+            buffer.seek(0)
+            hasher = hashlib.sha256()
+            while True:
+                chunk = buffer.read(65536)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+            sha256_hex = hasher.hexdigest()
 
             buffer.seek(0)
             s3_client.upload_fileobj(
@@ -232,27 +263,36 @@ def ingest_hour(
                         "domains": requested_domains,
                         "total_rows": str(total_rows),
                         "kept_rows": str(kept_rows),
+                        "raw_bytes": str(raw_bytes),
+                        "compressed_bytes": str(compressed_bytes),
+                        "sha256": sha256_hex,
                     },
                 },
             )
 
     elapsed = time.monotonic() - started_at
     logger.info(
-        "DONE s3://%s/%s kept=%d/%d rows in %.2fs",
+        "DONE s3://%s/%s kept=%d/%d rows compressed=%dB sha256=%s in %.2fs",
         bucket,
         key,
         kept_rows,
         total_rows,
+        compressed_bytes,
+        (sha256_hex or "")[:12],
         elapsed,
     )
     return {
         "utc_hour": utc_hour,
+        "source_url": url,
         "s3_key": key,
         "status": "uploaded",
         "requested_domains": requested_domains,
         "existing_domains": requested_domains,
         "total_rows": total_rows,
         "kept_rows": kept_rows,
+        "raw_bytes": raw_bytes,
+        "compressed_bytes": compressed_bytes,
+        "sha256": sha256_hex,
     }
 
 
@@ -378,12 +418,16 @@ def main(argv: list[str] | None = None) -> int:
             logger.exception("FAILED ingesting %s: %s", ts.isoformat(), exc)
             return {
                 "utc_hour": ts.strftime("%Y-%m-%dT%H:00:00Z"),
+                "source_url": build_wikimedia_url(ts),
                 "s3_key": build_s3_key(ts),
                 "status": "failed",
                 "requested_domains": canonical_domains_str(target_domains),
                 "existing_domains": None,
                 "total_rows": 0,
                 "kept_rows": 0,
+                "raw_bytes": 0,
+                "compressed_bytes": 0,
+                "sha256": None,
                 "error": str(exc),
             }
         if result["status"] == "uploaded" and args.sleep_seconds > 0:
@@ -423,6 +467,12 @@ def main(argv: list[str] | None = None) -> int:
         "expected_hours": len(hours),
         "coverage_status": "complete" if is_complete else "partial",
         "counts": counts,
+        "totals": {
+            "total_rows": sum(int(h.get("total_rows", 0)) for h in hour_results),
+            "kept_rows": sum(int(h.get("kept_rows", 0)) for h in hour_results),
+            "total_raw_bytes": sum(int(h.get("raw_bytes", 0)) for h in hour_results),
+            "total_compressed_bytes": sum(int(h.get("compressed_bytes", 0)) for h in hour_results),
+        },
         "hours": hour_results,
     }
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import gzip
+import hashlib
 import io
 import json
 from unittest.mock import MagicMock, patch
@@ -84,6 +85,8 @@ def test_ingest_missing_404_fails_strict_and_writes_partial_manifest(tmp_path):
     manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
     assert manifest["coverage_status"] == "partial"
     assert manifest["counts"]["missing"] == 1
+    assert manifest["totals"]["total_compressed_bytes"] == 0
+    assert manifest["hours"][0]["source_url"].endswith("pageviews-20261101-000000.gz")
 
     with patch.object(ing, "get_thread_clients", return_value=(fake_session, fake_s3)):
         rc_allow = ing.main(
@@ -140,9 +143,17 @@ def test_ingest_detects_domain_metadata_mismatch_and_supports_overwrite():
     )
     assert res_overwrite["status"] == "uploaded"
     assert res_overwrite["kept_rows"] == 2
+    assert res_overwrite["raw_bytes"] > 0
+    assert res_overwrite["compressed_bytes"] == len(fake_s3.objects[key][0])
+    expected_sha = hashlib.sha256(fake_s3.objects[key][0]).hexdigest()
+    assert res_overwrite["sha256"] == expected_sha
+    assert res_overwrite["source_url"] == ing.build_wikimedia_url(ts)
     assert fake_s3.objects[key][1]["domains"] == "en,en.m,vi,vi.m"
+    assert fake_s3.objects[key][1]["sha256"] == expected_sha
+    assert fake_s3.objects[key][1]["compressed_bytes"] == str(res_overwrite["compressed_bytes"])
+    assert fake_s3.objects[key][1]["raw_bytes"] == str(res_overwrite["raw_bytes"])
 
-    # Matching metadata -> cleanly skips without downloading
+    # Matching metadata -> cleanly skips without downloading and preserves recorded stats
     fake_session.get.reset_mock()
     res_skip = ing.ingest_hour(
         session=fake_session,
@@ -152,4 +163,6 @@ def test_ingest_detects_domain_metadata_mismatch_and_supports_overwrite():
         target_domains={b"en", b"en.m", b"vi", b"vi.m"},
     )
     assert res_skip["status"] == "skipped"
+    assert res_skip["sha256"] == expected_sha
+    assert res_skip["compressed_bytes"] == res_overwrite["compressed_bytes"]
     assert fake_session.get.call_count == 0
