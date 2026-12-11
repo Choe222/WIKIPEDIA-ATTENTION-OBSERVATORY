@@ -1,0 +1,57 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dashboard
+  namespace: wiki-obs
+  labels:
+    app: dashboard
+spec:
+  replicas: 0
+  selector:
+    matchLabels:
+      app: dashboard
+  template:
+    metadata:
+      labels:
+        app: dashboard
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      nodeSelector:
+        wiki-obs/role: server
+      containers:
+        - name: dashboard
+          image: wiki-obs-serving:0.1
+          imagePullPolicy: Never
+          env:
+            - name: CH_HOST
+              value: "127.0.0.1"
+            - name: CH_PORT
+              value: "8123"
+            - name: CH_DB
+              value: "wiki_obs"
+            - name: CH_USER
+              value: "wiki_obs"
+          command:
+            - streamlit
+            - run
+            - /app/dashboard.py
+            - --server.address=127.0.0.1
+            - --server.port=8501
+            - --server.headless=true
+          ports:
+            - containerPort: 8501
+              name: http
+          readinessProbe:
+            httpGet:
+              path: /_stcore/health
+              port: 8501
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "500m"
+              memory: "768Mi"

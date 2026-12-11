@@ -1,0 +1,63 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: spark-master
+  namespace: wiki-obs
+  labels:
+    app: spark-master
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: spark-master
+  template:
+    metadata:
+      labels:
+        app: spark-master
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      nodeSelector:
+        wiki-obs/role: server
+      containers:
+        - name: spark-master
+          image: wiki-obs-spark:0.1
+          imagePullPolicy: Never
+          env:
+            - name: SPARK_MASTER_HOST
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+            - name: SPARK_LOCAL_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+            - name: SPARK_NO_DAEMONIZE
+              value: "true"
+          command:
+            - /bin/bash
+            - -c
+            - >
+              exec /opt/spark/bin/spark-class
+              org.apache.spark.deploy.master.Master
+              --host "${SPARK_MASTER_HOST}"
+              --port 7077
+              --webui-port 8080
+          ports:
+            - containerPort: 7077
+              name: spark
+            - containerPort: 8080
+              name: webui
+          readinessProbe:
+            httpGet:
+              path: /json/
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1024Mi"

@@ -1,0 +1,87 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: spark-worker
+  namespace: wiki-obs
+  labels:
+    app: spark-worker
+spec:
+  serviceName: spark-worker
+  podManagementPolicy: Parallel
+  replicas: 4
+  selector:
+    matchLabels:
+      app: spark-worker
+  template:
+    metadata:
+      labels:
+        app: spark-worker
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      terminationGracePeriodSeconds: 5
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: spark-worker
+              topologyKey: kubernetes.io/hostname
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              preference:
+                matchExpressions:
+                  - key: wiki-obs/role
+                    operator: In
+                    values:
+                      - worker
+      containers:
+        - name: spark-worker
+          image: wiki-obs-spark:0.1
+          imagePullPolicy: Never
+          env:
+            - name: SPARK_MASTER_HOST
+              valueFrom:
+                configMapKeyRef:
+                  name: wiki-obs-cluster-config
+                  key: CONTROL_PRIVATE_IP
+            - name: SPARK_LOCAL_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+            - name: SPARK_PUBLIC_DNS
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+            - name: SPARK_WORKER_CORES
+              value: "2"
+            - name: SPARK_WORKER_MEMORY
+              value: "4500m"
+            - name: SPARK_NO_DAEMONIZE
+              value: "true"
+          command:
+            - /bin/bash
+            - -c
+            - >
+              exec /opt/spark/bin/spark-class
+              org.apache.spark.deploy.worker.Worker
+              --cores "${SPARK_WORKER_CORES}"
+              --memory "${SPARK_WORKER_MEMORY}"
+              --webui-port 8081
+              "spark://${SPARK_MASTER_HOST}:7077"
+          ports:
+            - containerPort: 8081
+              name: webui
+          readinessProbe:
+            tcpSocket:
+              port: 8081
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: "1000m"
+              memory: "2048Mi"
+            limits:
+              cpu: "2000m"
+              memory: "5200Mi"

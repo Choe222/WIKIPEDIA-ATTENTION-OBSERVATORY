@@ -1,0 +1,8 @@
+aws_region                = "ap-southeast-2"
+instance_type             = "m6i.large"
+worker_count              = 3
+root_volume_size_gb       = 50
+auto_shutdown_minutes     = 540
+iam_instance_profile_name = "wiki-obs-compute-role"
+ssh_security_group_name   = "launch-wizard-1"
+k3s_version               = "v1.31.4+k3s1"
