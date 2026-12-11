@@ -1,16 +1,246 @@
 from __future__ import annotations
 
 import argparse
+from datetime import date, datetime, timedelta, timezone
 import json
 import logging
 from pathlib import Path
+import re
 import sys
-from datetime import date, datetime, timedelta, timezone
 from typing import Any
 import uuid
 
-from pyspark import StorageLevel
-from pyspark.sql import DataFrame, SparkSession, Window, functions as F
+try:
+    from pyspark import StorageLevel
+    from pyspark.sql import DataFrame, SparkSession, Window, functions as F
+except ImportError:  # Allows unit-testing pure-Python contract helpers without PySpark
+    StorageLevel = None  # type: ignore[assignment]
+    DataFrame = Any  # type: ignore[misc,assignment]
+    SparkSession = Any  # type: ignore[misc,assignment]
+    Window = None  # type: ignore[assignment]
+    F = None  # type: ignore[assignment]
+
+try:
+    from processing.common.manifest import (
+        REQUIRED_GOLD_TABLES,
+        ManifestValidationError,
+        classify_hourly_coverage,
+        compute_cutoff_hour,
+        normalize_warehouse_root,
+        parse_utc_hour_iso,
+        validate_publication_manifest,
+    )
+except ImportError:  # Standalone single-file EMR Serverless submit fallback
+    REQUIRED_GOLD_TABLES = (
+        "pageviews_daily",
+        "hourly_traffic_summary",
+        "pageviews_hourly_top",
+        "attention_bursts",
+    )
+
+    class ManifestValidationError(ValueError):
+        """Raised when a Gold publication manifest violates the strict publication contract."""
+
+    def normalize_warehouse_root(uri: str) -> str:
+        cleaned = str(uri or "").strip().rstrip("/")
+        if cleaned.startswith("s3a://"):
+            cleaned = "s3://" + cleaned[len("s3a://") :]
+        return cleaned
+
+    def _parse_iso_date(value: Any, field_name: str) -> date:
+        if isinstance(value, date) and not isinstance(value, datetime):
+            return value
+        if not isinstance(value, str) or not value.strip():
+            raise ManifestValidationError(f"Manifest field '{field_name}' must be an ISO date string.")
+        try:
+            return datetime.strptime(value.strip(), "%Y-%m-%d").date()
+        except ValueError as exc:
+            raise ManifestValidationError(
+                f"Manifest field '{field_name}' has invalid ISO date '{value}'."
+            ) from exc
+
+    def _parse_iso_utc_datetime(value: Any, field_name: str) -> datetime:
+        if not isinstance(value, str) or not value.strip():
+            raise ManifestValidationError(
+                f"Manifest field '{field_name}' must be a non-empty ISO UTC timestamp string."
+            )
+        text = value.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError as exc:
+            raise ManifestValidationError(
+                f"Manifest field '{field_name}' has invalid timestamp '{value}'."
+            ) from exc
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+
+    def _is_strict_int(value: Any) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool)
+
+    def validate_publication_manifest(
+        manifest: Any,
+        expected_catalog_type: str | None = None,
+        expected_warehouse_root: str | None = None,
+        req_start_date: date | str | None = None,
+        req_end_date: date | str | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(manifest, dict):
+            raise ManifestValidationError("Manifest must be a JSON object.")
+        schema_version = manifest.get("schema_version")
+        if not _is_strict_int(schema_version) or schema_version not in (1, 2):
+            raise ManifestValidationError(
+                f"Unsupported or missing manifest schema_version={schema_version!r}."
+            )
+        run_id = manifest.get("run_id")
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise ManifestValidationError("Manifest field 'run_id' must be a non-empty string.")
+        status = manifest.get("status")
+        if status != "COMMITTED":
+            raise ManifestValidationError(f"Refusing non-COMMITTED manifest: status={status!r}.")
+        catalog_type = manifest.get("catalog_type")
+        if not isinstance(catalog_type, str) or not catalog_type.strip():
+            raise ManifestValidationError("Manifest field 'catalog_type' must be a non-empty string.")
+        if expected_catalog_type is not None and catalog_type != expected_catalog_type:
+            raise ManifestValidationError(
+                f"Manifest catalog_type={catalog_type!r} does not match expected {expected_catalog_type!r}."
+            )
+        warehouse_root = manifest.get("warehouse_root")
+        if not isinstance(warehouse_root, str) or not warehouse_root.strip():
+            raise ManifestValidationError("Manifest field 'warehouse_root' must be a non-empty string.")
+        if expected_warehouse_root is not None and (
+            normalize_warehouse_root(warehouse_root)
+            != normalize_warehouse_root(expected_warehouse_root)
+        ):
+            raise ManifestValidationError(
+                f"Manifest warehouse_root={warehouse_root!r} does not match expected {expected_warehouse_root!r}."
+            )
+        m_start = _parse_iso_date(manifest.get("start_date"), "start_date")
+        m_end = _parse_iso_date(manifest.get("end_date"), "end_date")
+        if m_end < m_start:
+            raise ManifestValidationError("Manifest end_date is earlier than start_date.")
+        if req_start_date is not None and m_start > _parse_iso_date(req_start_date, "req_start_date"):
+            raise ManifestValidationError("Manifest start_date does not cover requested start_date.")
+        if req_end_date is not None and m_end < _parse_iso_date(req_end_date, "req_end_date"):
+            raise ManifestValidationError("Manifest end_date does not cover requested end_date.")
+        tables = manifest.get("tables")
+        if not isinstance(tables, dict):
+            raise ManifestValidationError("Manifest field 'tables' must be a JSON object.")
+        for tbl_name in REQUIRED_GOLD_TABLES:
+            entry = tables.get(tbl_name)
+            if not isinstance(entry, dict):
+                raise ManifestValidationError(f"Manifest missing required Gold table '{tbl_name}'.")
+            snap_id = entry.get("snapshot_id")
+            if not _is_strict_int(snap_id) or snap_id <= 0:
+                raise ManifestValidationError(
+                    f"Manifest table '{tbl_name}' has invalid snapshot_id={snap_id!r}."
+                )
+        if schema_version >= 2:
+            cov = manifest.get("coverage_status")
+            pub = manifest.get("publication_status")
+            if cov not in ("complete", "partial"):
+                raise ManifestValidationError(f"Invalid coverage_status={cov!r}.")
+            if pub not in ("final", "provisional"):
+                raise ManifestValidationError(f"Invalid publication_status={pub!r}.")
+            if (cov == "complete" and pub != "final") or (cov == "partial" and pub != "provisional"):
+                raise ManifestValidationError("Inconsistent coverage_status and publication_status.")
+            _parse_iso_utc_datetime(manifest.get("cutoff_hour"), "cutoff_hour")
+            exp_h = manifest.get("expected_hours")
+            avail_h = manifest.get("available_hours")
+            if not _is_strict_int(exp_h) or exp_h < 0:
+                raise ManifestValidationError(f"Invalid expected_hours={exp_h!r}.")
+            if not _is_strict_int(avail_h) or avail_h < 0 or avail_h > exp_h:
+                raise ManifestValidationError(f"Invalid available_hours={avail_h!r}.")
+        return manifest
+
+    def parse_utc_hour_iso(value: str) -> datetime:
+        text = value.strip()
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}", text):
+            return datetime.strptime(text, "%Y-%m-%dT%H").replace(tzinfo=timezone.utc)
+        dt = _parse_iso_utc_datetime(text, "cutoff_hour")
+        return dt.replace(minute=0, second=0, microsecond=0)
+
+    def compute_cutoff_hour(
+        end_date: date,
+        now_utc: datetime | None = None,
+        explicit_cutoff: datetime | str | None = None,
+    ) -> datetime:
+        if explicit_cutoff is not None and explicit_cutoff != "":
+            if isinstance(explicit_cutoff, str):
+                return parse_utc_hour_iso(explicit_cutoff)
+            return explicit_cutoff.astimezone(timezone.utc).replace(
+                minute=0, second=0, microsecond=0
+            )
+        now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(
+            minute=0, second=0, microsecond=0
+        )
+        end_day_last_hour = datetime.combine(
+            end_date, datetime.min.time(), tzinfo=timezone.utc
+        ) + timedelta(hours=23)
+        if end_date < now.date():
+            return end_day_last_hour
+        return min(now - timedelta(hours=2), end_day_last_hour)
+
+    def classify_hourly_coverage(
+        start_date: date,
+        end_date: date,
+        cutoff_hour: datetime,
+        silver_present_hours: set[datetime],
+        silver_markers: dict[str, dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        markers = silver_markers or {}
+        cutoff = cutoff_hour.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0)
+        normalized_present = {
+            dt.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0)
+            for dt in silver_present_hours
+        }
+        start_hour = datetime.combine(start_date, datetime.min.time(), tzinfo=timezone.utc)
+        end_hour = datetime.combine(end_date, datetime.min.time(), tzinfo=timezone.utc) + timedelta(
+            hours=23
+        )
+        covered_hours: list[str] = []
+        zero_view_hours: list[str] = []
+        missing_hours: list[str] = []
+        unpublished_hours: list[str] = []
+        expected_hours = 0
+        expected_through_cutoff_hours = 0
+        current = start_hour
+        while current <= end_hour:
+            expected_hours += 1
+            if current <= cutoff:
+                expected_through_cutoff_hours += 1
+            hour_iso = current.strftime("%Y-%m-%dT%H:00:00Z")
+            hour_key = current.strftime("%Y-%m-%dT%H")
+            marker = markers.get(hour_key) or markers.get(hour_iso)
+            if current in normalized_present:
+                covered_hours.append(hour_iso)
+            elif isinstance(marker, dict) and marker.get("status") == "zero_view":
+                zero_view_hours.append(hour_iso)
+            elif current <= cutoff:
+                missing_hours.append(hour_iso)
+            else:
+                unpublished_hours.append(hour_iso)
+            current += timedelta(hours=1)
+        available_hours = len(covered_hours) + len(zero_view_hours)
+        coverage_status = (
+            "complete" if (len(missing_hours) == 0 and len(unpublished_hours) == 0) else "partial"
+        )
+        publication_status = "final" if coverage_status == "complete" else "provisional"
+        return {
+            "cutoff_hour": cutoff.strftime("%Y-%m-%dT%H:00:00Z"),
+            "expected_hours": expected_hours,
+            "expected_through_cutoff_hours": expected_through_cutoff_hours,
+            "available_hours": available_hours,
+            "covered_hours": sorted(covered_hours),
+            "zero_view_hours": sorted(zero_view_hours),
+            "missing_hours": sorted(missing_hours),
+            "unpublished_hours": sorted(unpublished_hours),
+            "coverage_status": coverage_status,
+            "publication_status": publication_status,
+        }
+
 
 logging.basicConfig(
     level=logging.INFO,
@@ -37,6 +267,18 @@ def parse_utc_date(value: str) -> date:
         ) from exc
 
 
+def parse_fence_token(value: str | None) -> int | str | None:
+    """Parse optional fence token as int when numeric, otherwise non-empty string."""
+    if value is None or value == "":
+        return None
+    stripped = str(value).strip()
+    if not stripped:
+        return None
+    if re.fullmatch(r"\d+", stripped):
+        return int(stripped)
+    return stripped
+
+
 def create_spark_session(
     bucket: str,
     region: str,
@@ -54,6 +296,7 @@ def create_spark_session(
             "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions",
         )
         .config("spark.sql.catalog.lakehouse", "org.apache.iceberg.spark.SparkCatalog")
+        .config("spark.sql.catalog.lakehouse.cache-enabled", "false")
         .config("spark.sql.sources.partitionOverwriteMode", "dynamic")
     )
     if catalog_type == "glue":
@@ -197,20 +440,7 @@ def build_attention_bursts(
     min_baseline_hours: int = 24,
     episode_horizon_hours: int = 168,
 ) -> DataFrame:
-    """Detect hourly attention bursts and classify them causally over a fixed horizon.
-
-    Metric contract:
-    - Baseline mean/std are computed over observed (non-zero) hours in the trailing
-      `[-lookback_hours, -1h]` window (`baseline_observed_hours`).
-    - Episodes stitch consecutive bursts separated by <= 2 hours (<= 7200s) across
-      midnight/month boundaries using `episode_horizon_hours` of prior context.
-    - Classification is strictly causal (uses only data <= `event_hour`) so daily
-      incremental runs and multi-day/monthly runs produce identical deterministic
-      labels (`episode_id`, `burst_duration_hours`, `burst_active_hours`,
-      `episode_count`, `attention_type`).
-    - `burst_duration_hours` is the elapsed span from episode start to `event_hour`
-      (inclusive), while `burst_active_hours` counts the actual bursting hours so far.
-    """
+    """Detect hourly attention bursts and classify them causally over a fixed horizon."""
     start_ts = datetime.combine(start_date, datetime.min.time(), tzinfo=timezone.utc)
     end_ts_excl = datetime.combine(
         end_date + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc
@@ -226,8 +456,6 @@ def build_attention_bursts(
         .withColumn("event_epoch", F.unix_timestamp("event_hour"))
     )
 
-    # Candidate pruning must span [start - episode_horizon, end) so prior episodes
-    # within the causal classification horizon are never pruned away.
     candidate_pages = (
         hourly.filter(
             (F.col("event_epoch") >= F.lit(context_start_epoch))
@@ -490,13 +718,124 @@ def get_latest_snapshot_id(spark: SparkSession, table_name: str) -> int | None:
     rows = spark.sql(
         f"SELECT snapshot_id FROM {table_name}.snapshots ORDER BY committed_at DESC LIMIT 1"
     ).collect()
-    return int(rows[0].snapshot_id) if rows else None
+    return int(rows[0].snapshot_id) if rows and rows[0].snapshot_id is not None else None
 
 
-def validate_gold_invariants(spark: SparkSession, date_range_cond) -> dict[str, Any]:
-    """Verify cross-table Gold consistency before publishing a run manifest."""
+def capture_and_verify_written_snapshot(
+    spark: SparkSession,
+    table_name: str,
+    run_id: str,
+    before_snap: int | None,
+    fence_token: Any = None,
+) -> int:
+    """Verify the newly committed snapshot belongs to this run/fence and had expected parent_id."""
+    rows = spark.sql(
+        f"SELECT snapshot_id, parent_id, summary FROM {table_name}.snapshots "
+        "ORDER BY committed_at DESC LIMIT 1"
+    ).collect()
+    if not rows or rows[0].snapshot_id is None:
+        raise RuntimeError(f"No Iceberg snapshot committed for {table_name} (run_id={run_id}).")
+
+    row = rows[0]
+    written_snap = int(row.snapshot_id)
+    parent_id = int(row.parent_id) if row.parent_id is not None else None
+
+    if before_snap is None:
+        if parent_id is not None:
+            raise RuntimeError(
+                f"Fencing violation on {table_name}: expected parent_id=None for first commit, "
+                f"got parent_id={parent_id} (written_snap={written_snap}, run_id={run_id})."
+            )
+    elif parent_id != int(before_snap):
+        raise RuntimeError(
+            f"Fencing violation on {table_name}: expected parent_id={before_snap}, "
+            f"got parent_id={parent_id} (written_snap={written_snap}, run_id={run_id})."
+        )
+
+    summary = getattr(row, "summary", None)
+    if isinstance(summary, dict):
+        snap_run_id = summary.get("run_id")
+        if snap_run_id is not None and str(snap_run_id) != run_id:
+            raise RuntimeError(
+                f"Fencing violation on {table_name}: snapshot {written_snap} has "
+                f"run_id={snap_run_id!r}, expected {run_id!r}."
+            )
+        if fence_token is not None and str(fence_token) != "":
+            snap_fence = summary.get("fence_token")
+            if snap_fence is not None and str(snap_fence) != str(fence_token):
+                raise RuntimeError(
+                    f"Fencing violation on {table_name}: snapshot {written_snap} has "
+                    f"fence_token={snap_fence!r}, expected {str(fence_token)!r}."
+                )
+
+    return written_snap
+
+
+def write_gold_table_with_fencing(
+    spark: SparkSession,
+    df: DataFrame,
+    table_name: str,
+    date_range_cond,
+    sort_cols: tuple[str, ...],
+    run_id: str,
+    fence_token: Any = None,
+) -> int:
+    """Write a Gold Iceberg partition overwrite tagged with run_id/fence_token and verify snapshot."""
+    before_snap = get_latest_snapshot_id(spark, table_name)
+    writer = (
+        df.sortWithinPartitions(*sort_cols)
+        .writeTo(table_name)
+        .option("snapshot-property.run_id", run_id)
+    )
+    if fence_token is not None and str(fence_token) != "":
+        writer = writer.option("snapshot-property.fence_token", str(fence_token))
+    writer.overwrite(date_range_cond)
+    return capture_and_verify_written_snapshot(
+        spark=spark,
+        table_name=table_name,
+        run_id=run_id,
+        before_snap=before_snap,
+        fence_token=fence_token,
+    )
+
+
+def verify_snapshots_unchanged(
+    spark: SparkSession, expected_snapshots: dict[str, int]
+) -> None:
+    """Re-verify all 4 Gold tables still point to their fenced written snapshots before manifest commit."""
+    for short_name, full_name in GOLD_TABLES.items():
+        expected = expected_snapshots.get(short_name)
+        if expected is None or int(expected) <= 0:
+            raise RuntimeError(
+                f"Missing written snapshot_id for {full_name} before manifest commit."
+            )
+        current = get_latest_snapshot_id(spark, full_name)
+        if current != int(expected):
+            raise RuntimeError(
+                f"Interleaved writer detected on {full_name} before manifest commit: "
+                f"expected snapshot_id={expected}, found {current}."
+            )
+
+
+def _read_gold_table(
+    spark: SparkSession, table_short: str, snapshot_ids: dict[str, int] | None = None
+) -> DataFrame:
+    full_name = GOLD_TABLES[table_short]
+    if snapshot_ids and snapshot_ids.get(table_short) is not None:
+        return spark.read.option("snapshot-id", str(snapshot_ids[table_short])).table(
+            full_name
+        )
+    return spark.table(full_name)
+
+
+def validate_gold_invariants(
+    spark: SparkSession,
+    date_range_cond,
+    snapshot_ids: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    """Verify cross-table Gold consistency pinned to captured snapshot IDs."""
     daily_stats = (
-        spark.table("lakehouse.gold.pageviews_daily")
+        _read_gold_table(spark, "pageviews_daily", snapshot_ids)
         .filter(date_range_cond)
         .agg(
             F.count("*").alias("row_count"),
@@ -517,7 +856,7 @@ def validate_gold_invariants(spark: SparkSession, date_range_cond) -> dict[str, 
         .collect()[0]
     )
     hourly_stats = (
-        spark.table("lakehouse.gold.hourly_traffic_summary")
+        _read_gold_table(spark, "hourly_traffic_summary", snapshot_ids)
         .filter(date_range_cond)
         .agg(
             F.count("*").alias("row_count"),
@@ -526,10 +865,14 @@ def validate_gold_invariants(spark: SparkSession, date_range_cond) -> dict[str, 
         .collect()[0]
     )
     hourly_top_count = (
-        spark.table("lakehouse.gold.pageviews_hourly_top").filter(date_range_cond).count()
+        _read_gold_table(spark, "pageviews_hourly_top", snapshot_ids)
+        .filter(date_range_cond)
+        .count()
     )
     burst_count = (
-        spark.table("lakehouse.gold.attention_bursts").filter(date_range_cond).count()
+        _read_gold_table(spark, "attention_bursts", snapshot_ids)
+        .filter(date_range_cond)
+        .count()
     )
 
     if int(daily_stats.platform_mismatch_rows) > 0:
@@ -572,6 +915,109 @@ def write_text_hadoop_fs(spark: SparkSession, uri: str, content: str) -> None:
         out.close()
 
 
+def read_text_hadoop_fs(spark: SparkSession | None, uri: str) -> str | None:
+    """Read UTF-8 text from local filesystem or Spark Hadoop FileSystem; return None if absent."""
+    if spark is None or uri.startswith("file://") or "://" not in uri:
+        local_path = Path(uri[7:] if uri.startswith("file://") else uri)
+        if not local_path.exists():
+            return None
+        return local_path.read_text(encoding="utf-8")
+
+    jvm = spark._jvm
+    hconf = spark._jsc.hadoopConfiguration()
+    path = jvm.org.apache.hadoop.fs.Path(uri)
+    fs = path.getFileSystem(hconf)
+    if not fs.exists(path):
+        return None
+    stream = fs.open(path)
+    reader = jvm.java.io.BufferedReader(jvm.java.io.InputStreamReader(stream, "UTF-8"))
+    try:
+        lines: list[str] = []
+        while True:
+            line = reader.readLine()
+            if line is None:
+                break
+            lines.append(line)
+        return "\n".join(lines)
+    finally:
+        reader.close()
+
+
+def read_silver_coverage_markers(
+    spark: SparkSession | None,
+    coverage_dir_uri: str,
+    start_date: date,
+    end_date: date,
+) -> dict[str, dict[str, Any]]:
+    """Load any Silver hourly coverage markers under `coverage_dir_uri` for [start_date, end_date]."""
+    markers: dict[str, dict[str, Any]] = {}
+    base = coverage_dir_uri.rstrip("/")
+    current = datetime.combine(start_date, datetime.min.time(), tzinfo=timezone.utc)
+    end_hour = datetime.combine(end_date, datetime.min.time(), tzinfo=timezone.utc) + timedelta(
+        hours=23
+    )
+    while current <= end_hour:
+        hour_key = current.strftime("%Y-%m-%dT%H")
+        marker_uri = f"{base}/{hour_key}.json"
+        raw = read_text_hadoop_fs(spark, marker_uri)
+        if raw is not None:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    markers[hour_key] = parsed
+            except json.JSONDecodeError:
+                logger.warning("Ignoring malformed Silver coverage marker: %s", marker_uri)
+        current += timedelta(hours=1)
+    return markers
+
+
+def collect_silver_coverage(
+    spark: SparkSession,
+    silver_df: DataFrame,
+    start_date: date,
+    end_date: date,
+    coverage_dir_uri: str,
+    cutoff_hour: datetime,
+) -> dict[str, Any]:
+    """Compute 4-way hourly coverage across [start_date, end_date] from Silver rows + markers."""
+    start_ts = datetime.combine(start_date, datetime.min.time(), tzinfo=timezone.utc)
+    end_ts_excl = datetime.combine(
+        end_date + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc
+    )
+    hour_rows = (
+        silver_df.filter(
+            (F.col("event_hour") >= F.lit(start_ts))
+            & (F.col("event_hour") < F.lit(end_ts_excl))
+        )
+        .select("event_hour")
+        .distinct()
+        .collect()
+    )
+    present_hours: set[datetime] = set()
+    for row in hour_rows:
+        eh = row.event_hour
+        if isinstance(eh, datetime):
+            if eh.tzinfo is None:
+                eh = eh.replace(tzinfo=timezone.utc)
+            present_hours.add(
+                eh.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0)
+            )
+
+    markers = read_silver_coverage_markers(
+        spark=spark,
+        coverage_dir_uri=coverage_dir_uri,
+        start_date=start_date,
+        end_date=end_date,
+    )
+    return classify_hourly_coverage(
+        start_date=start_date,
+        end_date=end_date,
+        cutoff_hour=cutoff_hour,
+        silver_present_hours=present_hours,
+        silver_markers=markers,
+    )
+
+
 def publish_gold_manifest(
     spark: SparkSession,
     run_id: str,
@@ -582,37 +1028,85 @@ def publish_gold_manifest(
     end_date: date,
     table_metrics: dict[str, Any],
     manifest_out: str = "",
+    snapshot_ids: dict[str, int] | None = None,
+    fence_token: int | str | None = None,
+    coverage: dict[str, Any] | None = None,
+    update_latest: bool = True,
 ) -> dict[str, Any]:
-    """Commit an atomic 4-table Gold publication manifest and advance `latest.json`."""
+    """Commit an atomic 4-table Gold publication manifest v2 and optionally advance `latest.json`."""
+    resolved_snapshots: dict[str, int] = {}
+    if snapshot_ids is not None:
+        verify_snapshots_unchanged(spark, snapshot_ids)
+        resolved_snapshots = {k: int(v) for k, v in snapshot_ids.items()}
+    else:
+        for short_name, full_name in GOLD_TABLES.items():
+            snap_id = get_latest_snapshot_id(spark, full_name)
+            if snap_id is None or snap_id <= 0:
+                raise RuntimeError(
+                    f"Missing valid Iceberg snapshot_id for {full_name} during manifest commit."
+                )
+            resolved_snapshots[short_name] = snap_id
+
     tables_payload: dict[str, Any] = {}
     for short_name, full_name in GOLD_TABLES.items():
         tables_payload[short_name] = {
             "table": full_name,
-            "snapshot_id": get_latest_snapshot_id(spark, full_name),
+            "snapshot_id": resolved_snapshots[short_name],
             **table_metrics[short_name],
         }
 
-    manifest = {
-        "schema_version": 1,
+    cov = coverage or classify_hourly_coverage(
+        start_date=start_date,
+        end_date=end_date,
+        cutoff_hour=compute_cutoff_hour(end_date),
+        silver_present_hours=set(),
+        silver_markers={},
+    )
+
+    manifest: dict[str, Any] = {
+        "schema_version": 2,
         "run_id": run_id,
-        "published_at": datetime.now(timezone.utc).isoformat(),
+        "published_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "catalog_type": catalog_type,
         "warehouse_root": warehouse_root,
         "start_date": start_date.isoformat(),
         "end_date": end_date.isoformat(),
+        "cutoff_hour": cov["cutoff_hour"],
+        "expected_hours": cov["expected_hours"],
+        "expected_through_cutoff_hours": cov["expected_through_cutoff_hours"],
+        "available_hours": cov["available_hours"],
+        "missing_hours": cov["missing_hours"],
+        "zero_view_hours": cov["zero_view_hours"],
+        "unpublished_hours": cov["unpublished_hours"],
+        "coverage_status": cov["coverage_status"],
+        "publication_status": cov["publication_status"],
         "status": "COMMITTED",
         "tables": tables_payload,
     }
+    if fence_token is not None and str(fence_token) != "":
+        manifest["fence_token"] = fence_token
+
+    validate_publication_manifest(
+        manifest,
+        expected_catalog_type=catalog_type,
+        expected_warehouse_root=warehouse_root,
+        req_start_date=start_date,
+        req_end_date=end_date,
+    )
+
     payload_str = json.dumps(manifest, indent=2, sort_keys=True)
 
     if manifest_prefix:
         root = warehouse_root.rstrip("/")
         prefix = manifest_prefix.strip("/")
         run_uri = f"{root}/{prefix}/{run_id}.json"
-        latest_uri = f"{root}/{prefix}/latest.json"
         write_text_hadoop_fs(spark, run_uri, payload_str)
-        write_text_hadoop_fs(spark, latest_uri, payload_str)
-        logger.info("PUBLISHED Gold manifest: %s (and updated %s)", run_uri, latest_uri)
+        if update_latest:
+            latest_uri = f"{root}/{prefix}/latest.json"
+            write_text_hadoop_fs(spark, latest_uri, payload_str)
+            logger.info("PUBLISHED Gold manifest: %s (and updated %s)", run_uri, latest_uri)
+        else:
+            logger.info("PUBLISHED immutable Gold manifest: %s (--no-update-latest)", run_uri)
 
     if manifest_out:
         out_path = Path(manifest_out)
@@ -671,6 +1165,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional publication run_id (default: gold-<UTC timestamp>-<uuid6>)",
     )
     parser.add_argument(
+        "--fence-token",
+        default="",
+        help="Optional monotonic coordinator fence token recorded in snapshot properties and manifest",
+    )
+    parser.add_argument(
+        "--cutoff-hour",
+        default="",
+        help="Optional UTC cutoff hour (YYYY-MM-DDTHH or ISO UTC timestamp) for coverage classification",
+    )
+    parser.add_argument(
+        "--silver-coverage-dir",
+        default="",
+        help="Optional directory/URI containing Silver hourly_coverage/*.json markers",
+    )
+    parser.add_argument(
+        "--no-update-latest",
+        action="store_true",
+        help="Write immutable {manifest_prefix}/{run_id}.json without overwriting latest.json",
+    )
+    parser.add_argument(
         "--manifest-prefix",
         default="manifests/gold",
         help="Sub-prefix under warehouse root for atomic 4-table publication manifests",
@@ -695,6 +1209,15 @@ def main(argv: list[str] | None = None) -> int:
         logger.error("--hourly-top-k must be >= 1")
         return 2
 
+    explicit_cutoff: datetime | None = None
+    if args.cutoff_hour:
+        try:
+            explicit_cutoff = parse_utc_hour_iso(args.cutoff_hour)
+        except ManifestValidationError as exc:
+            logger.error("Invalid --cutoff-hour: %s", exc)
+            return 2
+
+    fence_token = parse_fence_token(args.fence_token)
     run_id = args.run_id or (
         f"gold-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
     )
@@ -708,6 +1231,14 @@ def main(argv: list[str] | None = None) -> int:
 
     scheme = "s3" if args.catalog_type == "glue" else "s3a"
     warehouse_root = f"{scheme}://{args.bucket}/{args.warehouse_prefix}"
+    coverage_dir_uri = (
+        args.silver_coverage_dir
+        or f"{warehouse_root.rstrip('/')}/manifests/silver/hourly_coverage"
+    )
+    cutoff_hour = compute_cutoff_hour(
+        end_date=args.end_date,
+        explicit_cutoff=explicit_cutoff,
+    )
 
     spark = create_spark_session(
         bucket=args.bucket,
@@ -731,6 +1262,15 @@ def main(argv: list[str] | None = None) -> int:
             .persist(StorageLevel.MEMORY_AND_DISK)
         )
 
+        coverage = collect_silver_coverage(
+            spark=spark,
+            silver_df=silver_df,
+            start_date=args.start_date,
+            end_date=args.end_date,
+            coverage_dir_uri=coverage_dir_uri,
+            cutoff_hour=cutoff_hour,
+        )
+
         date_range_cond = (
             (F.col("event_date") >= F.lit(args.start_date))
             & (F.col("event_date") <= F.lit(args.end_date))
@@ -740,13 +1280,19 @@ def main(argv: list[str] | None = None) -> int:
             silver_df, args.start_date, args.end_date
         ).persist(StorageLevel.MEMORY_AND_DISK)
 
+        written_snapshots: dict[str, int] = {}
+
         daily_df = build_daily_aggregates(
             silver_df, args.start_date, args.end_date, hourly_pages=hourly_pages
         )
-        (
-            daily_df.sortWithinPartitions("daily_rank")
-            .writeTo("lakehouse.gold.pageviews_daily")
-            .overwrite(date_range_cond)
+        written_snapshots["pageviews_daily"] = write_gold_table_with_fencing(
+            spark=spark,
+            df=daily_df,
+            table_name=GOLD_TABLES["pageviews_daily"],
+            date_range_cond=date_range_cond,
+            sort_cols=("daily_rank",),
+            run_id=run_id,
+            fence_token=fence_token,
         )
 
         hourly_summary_df, hourly_top_df = build_hourly_aggregates(
@@ -756,15 +1302,23 @@ def main(argv: list[str] | None = None) -> int:
             top_k=args.hourly_top_k,
             hourly_pages=hourly_pages,
         )
-        (
-            hourly_summary_df.sortWithinPartitions("event_hour")
-            .writeTo("lakehouse.gold.hourly_traffic_summary")
-            .overwrite(date_range_cond)
+        written_snapshots["hourly_traffic_summary"] = write_gold_table_with_fencing(
+            spark=spark,
+            df=hourly_summary_df,
+            table_name=GOLD_TABLES["hourly_traffic_summary"],
+            date_range_cond=date_range_cond,
+            sort_cols=("event_hour",),
+            run_id=run_id,
+            fence_token=fence_token,
         )
-        (
-            hourly_top_df.sortWithinPartitions("event_hour", "hourly_rank")
-            .writeTo("lakehouse.gold.pageviews_hourly_top")
-            .overwrite(date_range_cond)
+        written_snapshots["pageviews_hourly_top"] = write_gold_table_with_fencing(
+            spark=spark,
+            df=hourly_top_df,
+            table_name=GOLD_TABLES["pageviews_hourly_top"],
+            date_range_cond=date_range_cond,
+            sort_cols=("event_hour", "hourly_rank"),
+            run_id=run_id,
+            fence_token=fence_token,
         )
 
         bursts_df = build_attention_bursts(
@@ -778,13 +1332,21 @@ def main(argv: list[str] | None = None) -> int:
             min_baseline_hours=args.min_baseline_hours,
             episode_horizon_hours=args.episode_horizon_hours,
         )
-        (
-            bursts_df.sortWithinPartitions("z_score")
-            .writeTo("lakehouse.gold.attention_bursts")
-            .overwrite(date_range_cond)
+        written_snapshots["attention_bursts"] = write_gold_table_with_fencing(
+            spark=spark,
+            df=bursts_df,
+            table_name=GOLD_TABLES["attention_bursts"],
+            date_range_cond=date_range_cond,
+            sort_cols=("z_score",),
+            run_id=run_id,
+            fence_token=fence_token,
         )
 
-        table_metrics = validate_gold_invariants(spark, date_range_cond)
+        table_metrics = validate_gold_invariants(
+            spark,
+            date_range_cond,
+            snapshot_ids=written_snapshots,
+        )
         manifest = publish_gold_manifest(
             spark=spark,
             run_id=run_id,
@@ -795,11 +1357,19 @@ def main(argv: list[str] | None = None) -> int:
             end_date=args.end_date,
             table_metrics=table_metrics,
             manifest_out=args.manifest_out,
+            snapshot_ids=written_snapshots,
+            fence_token=fence_token,
+            coverage=coverage,
+            update_latest=not args.no_update_latest,
         )
 
         logger.info(
-            "DONE run_id=%s daily=%d hourly_summary=%d hourly_top=%d bursts=%d for %s..%s",
+            "DONE run_id=%s coverage=%s (%d/%dh) publication=%s daily=%d hourly_summary=%d hourly_top=%d bursts=%d for %s..%s",
             manifest["run_id"],
+            manifest["coverage_status"],
+            manifest["available_hours"],
+            manifest["expected_hours"],
+            manifest["publication_status"],
             table_metrics["pageviews_daily"]["row_count"],
             table_metrics["hourly_traffic_summary"]["row_count"],
             table_metrics["pageviews_hourly_top"]["row_count"],
