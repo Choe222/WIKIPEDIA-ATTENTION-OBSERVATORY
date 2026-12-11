@@ -1,0 +1,13 @@
+# Overlay the local Compose file only on the broker EC2 host.
+# KAFKA_PRIVATE_IP must be the broker's private interface, never 0.0.0.0.
+services:
+  kafka:
+    ports:
+      - "${KAFKA_PRIVATE_IP:?Set broker private IP}:${KAFKA_PRIVATE_PORT:-19092}:19092"
+    environment:
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,PRIVATE://0.0.0.0:19092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PRIVATE://${KAFKA_PRIVATE_IP:?Set broker private IP}:${KAFKA_PRIVATE_PORT:-19092}
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PRIVATE:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+    volumes:
+      - "${KAFKA_DATA_DIR:?Set persistent EBS mount directory}:/tmp/kraft-combined-logs"
