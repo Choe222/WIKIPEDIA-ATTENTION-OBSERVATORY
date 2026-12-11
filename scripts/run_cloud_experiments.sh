@@ -17,14 +17,17 @@ SCALE_END_HOUR="${SCALE_END_HOUR:-${START_DATE}T23}"
 STREAM_SHUFFLE_PARTITIONS="${STREAM_SHUFFLE_PARTITIONS:-16}"
 STREAM_TRIGGER_SECONDS="${STREAM_TRIGGER_SECONDS:-10}"
 OUT_DIR="results/${RUN_ID}"
+STREAM_SUFFIX=$(printf '%s' "${RUN_ID}" | sha256sum | cut -c1-16)
+STREAM_TOPIC="wiki.pageviews.experiment.${STREAM_SUFFIX}"
+STREAM_TABLE="lakehouse.streaming.experiment_${STREAM_SUFFIX}"
+EVENTS_TABLE="lakehouse.streaming.events_${STREAM_SUFFIX}"
 
 mkdir -p "${OUT_DIR}"
 LOG_FILE="${OUT_DIR}/pipeline.log"
 
 exec > >(tee -a "${LOG_FILE}") 2>&1
 
-# Cancel the 240-minute OS watchdog from user_data; trap EXIT owns shutdown now.
-sudo shutdown -c 2>/dev/null || true
+# Keep the independent OS watchdog armed even if this process hangs or is killed.
 
 wait_for_healthy() {
     local container_name="$1"
@@ -53,8 +56,8 @@ wait_for_stream_started() {
         fi
         sleep 1
     done
-    echo "WARNING: STREAM STARTED not seen within ${max_attempts}s, continuing..." >&2
-    return 0
+    echo "ERROR: STREAM STARTED not seen within ${max_attempts}s" >&2
+    return 1
 }
 
 wait_for_stream_rows() {
@@ -75,8 +78,8 @@ wait_for_stream_rows() {
         fi
         sleep 2
     done
-    echo "WARNING: Streaming reached ${total}/${target_rows} rows within ${timeout_sec}s" >&2
-    return 0
+    echo "ERROR: Streaming reached ${total}/${target_rows} rows within ${timeout_sec}s" >&2
+    return 1
 }
 
 run_chunked_silver() {
@@ -129,7 +132,9 @@ run_chunked_gold() {
         c_end=$(date -u -d "@${chunk_end_epoch}" +"%Y-%m-%d")
         echo "--- Gold chunk: ${c_start}..${c_end} ---"
         make spark-gold BUCKET="${BUCKET}" AWS_REGION="${AWS_REGION}" \
-            START_DATE="${c_start}" END_DATE="${c_end}"
+            START_DATE="${c_start}" END_DATE="${c_end}" \
+            EXTRA_ARGS="--run-id ${RUN_ID}-${c_start} --no-update-latest"
+        printf '%s,%s,%s\n' "${c_start}" "${c_end}" "${RUN_ID}-${c_start}" >> "${OUT_DIR}/gold_chunks.csv"
         cur_epoch=$((chunk_end_epoch + 86400))
     done
 }
@@ -138,9 +143,9 @@ cleanup_and_upload() {
     local exit_code=$?
     echo "=== [$(date -u +%FT%TZ)] Pipeline exited with code ${exit_code} ==="
 
-    docker rm -f wiki-obs-spark-stream >/dev/null 2>&1 || true
-    make stream-down || true
-    make serving-down || true
+    timeout 30s docker rm -f wiki-obs-spark-stream >/dev/null 2>&1 || true
+    timeout 30s make stream-down || true
+    timeout 30s make serving-down || true
 
     echo "=== Uploading artifacts to s3://${BUCKET}/experiments/${RUN_ID}/ ==="
     local aws_mount=()
@@ -148,7 +153,7 @@ cleanup_and_upload() {
         aws_mount=(-v "${HOME}/.aws:/tmp/.aws:ro" -e "AWS_PROFILE=${AWS_PROFILE}" -e "AWS_SDK_LOAD_CONFIG=1")
     fi
 
-    docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp \
+    timeout 120s docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp \
         "${aws_mount[@]}" \
         -v "$(pwd)/${OUT_DIR}:/results:ro" \
         docker.io/amazon/aws-cli:2.43.2 \
@@ -163,6 +168,8 @@ cleanup_and_upload() {
 }
 
 trap cleanup_and_upload EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 echo "=== [$(date -u +%FT%TZ)] Starting cloud experiment run: ${RUN_ID} ==="
 echo "Range: hours=${START_HOUR}..${END_HOUR}, dates=${START_DATE}..${END_DATE}, scale_end=${SCALE_END_HOUR}, workers=${WORKERS}"
@@ -193,6 +200,7 @@ make spark-bench-layout BUCKET="${BUCKET}" AWS_REGION="${AWS_REGION}" \
     | tee "${OUT_DIR}/storage_layout_read.md"
 
 # 4. Gold attention metrics (chunked by SILVER_CHUNK_DAYS for multi-month safety)
+: > "${OUT_DIR}/gold_chunks.csv"
 run_chunked_gold "${START_DATE}" "${END_DATE}" "${SILVER_CHUNK_DAYS}"
 
 # 5. Experiment B: Batch scale-out (1, 2, 4, 8, 16 cores on representative 24h workload)
@@ -218,13 +226,13 @@ wait_for_healthy wiki-obs-kafka
 docker exec wiki-obs-kafka /opt/kafka/bin/kafka-topics.sh \
     --bootstrap-server localhost:9092 \
     --create --if-not-exists \
-    --topic wiki.pageviews.raw \
+    --topic "${STREAM_TOPIC}" \
     --partitions 16 \
     --replication-factor 1
 
 make spark-stream BUCKET="${BUCKET}" AWS_REGION="${AWS_REGION}" \
     SHUFFLE_PARTITIONS="${STREAM_SHUFFLE_PARTITIONS}" \
-    EXTRA_ARGS="--checkpoint-name ${RUN_ID} --trigger-seconds ${STREAM_TRIGGER_SECONDS}" \
+    EXTRA_ARGS="--checkpoint-name ${RUN_ID} --trigger-seconds ${STREAM_TRIGGER_SECONDS} --topic ${STREAM_TOPIC} --table ${STREAM_TABLE} --events-table ${EVENTS_TABLE}" \
     > "${STREAM_LOG}" 2>&1 &
 STREAM_PID=$!
 wait_for_stream_started "${STREAM_LOG}"
@@ -234,7 +242,7 @@ for rate in 2000 10000 0; do
     echo "=== Replay rate=${rate} events/s ===" | tee -a "${STREAM_LOG}"
     make replay-run BUCKET="${BUCKET}" AWS_REGION="${AWS_REGION}" \
         START="${START_DATE}T00" END="${START_DATE}T00" \
-        EXTRA_ARGS="--rate-limit ${rate} --max-events 50000"
+        EXTRA_ARGS="--rate-limit ${rate} --max-events 50000 --topic ${STREAM_TOPIC}"
     cumulative_rows=$((cumulative_rows + 50000))
     wait_for_stream_rows "${STREAM_LOG}" "${cumulative_rows}" 300
 done
@@ -259,20 +267,20 @@ grep "STREAM METRICS" "${STREAM_LOG}" | awk -v trig="$((STREAM_TRIGGER_SECONDS *
 echo "=== Failure recovery test: replay + mid-stream consumer kill ===" | tee -a "${STREAM_LOG}"
 make replay-run BUCKET="${BUCKET}" AWS_REGION="${AWS_REGION}" \
     START="${START_DATE}T00" END="${START_DATE}T00" \
-    EXTRA_ARGS="--rate-limit 5000 --max-events 50000" \
-    >> "${STREAM_LOG}" 2>&1 &
+    EXTRA_ARGS="--rate-limit 5000 --max-events 100000 --topic ${STREAM_TOPIC} --report-ground-truth" \
+    > "${OUT_DIR}/recovery_producer.log" 2>&1 &
 REPLAY_BG_PID=$!
 sleep 4
 docker kill wiki-obs-spark-stream || true
 wait "${STREAM_PID}" || true
-wait "${REPLAY_BG_PID}" || true
-cumulative_rows=$((cumulative_rows + 50000))
+wait "${REPLAY_BG_PID}"
+cumulative_rows=$((cumulative_rows + 100000))
 
 echo "=== Resuming consumer from S3 checkpoint ${RUN_ID} ===" | tee -a "${STREAM_LOG}"
 t_resume_start=$(date +%s)
 make spark-stream BUCKET="${BUCKET}" AWS_REGION="${AWS_REGION}" \
     SHUFFLE_PARTITIONS="${STREAM_SHUFFLE_PARTITIONS}" \
-    EXTRA_ARGS="--checkpoint-name ${RUN_ID} --trigger-seconds ${STREAM_TRIGGER_SECONDS}" \
+    EXTRA_ARGS="--checkpoint-name ${RUN_ID} --trigger-seconds ${STREAM_TRIGGER_SECONDS} --topic ${STREAM_TOPIC} --table ${STREAM_TABLE} --events-table ${EVENTS_TABLE}" \
     >> "${STREAM_LOG}" 2>&1 &
 STREAM_PID=$!
 wait_for_stream_rows "${STREAM_LOG}" "${cumulative_rows}" 300
@@ -282,16 +290,30 @@ docker stop wiki-obs-spark-stream || true
 wait "${STREAM_PID}" || true
 make stream-down
 
+read -r expected_keys expected_views expected_hours < <(python3 - "${OUT_DIR}/recovery_producer.log" <<'PYTRUTH'
+import json, sys
+from pathlib import Path
+rows = [json.loads(line.split("REPLAY GROUND_TRUTH ", 1)[1])
+        for line in Path(sys.argv[1]).read_text().splitlines() if "REPLAY GROUND_TRUTH " in line]
+if len(rows) != 1 or rows[0]["delivered"] != 100000:
+    raise SystemExit("Recovery requires exactly 100000 delivered source records")
+r = rows[0]
+print(r["expected_keys"], r["expected_total_views"], r["expected_distinct_hours"])
+PYTRUTH
+)
 make spark-verify-stream BUCKET="${BUCKET}" AWS_REGION="${AWS_REGION}" \
     CHECKPOINT_NAME="${RUN_ID}" \
-    EXTRA_ARGS="--recovery-seconds ${recovery_seconds}" \
+    EXTRA_ARGS="--recovery-seconds ${recovery_seconds} --table ${STREAM_TABLE} --events-table ${EVENTS_TABLE} --expected-keys ${expected_keys} --expected-total-views ${expected_views} --expected-distinct-hours ${expected_hours}" \
     | tee "${OUT_DIR}/failure_recovery.md"
 
 # 7. Experiment E: ClickHouse load + Raw vs Preaggregated benchmark
 make serving-up
 wait_for_healthy wiki-obs-clickhouse
-make serving-load BUCKET="${BUCKET}" AWS_REGION="${AWS_REGION}" \
-    START_DATE="${START_DATE}" END_DATE="${END_DATE}"
+while IFS=, read -r chunk_start chunk_end chunk_run; do
+    make serving-load BUCKET="${BUCKET}" AWS_REGION="${AWS_REGION}" \
+        START_DATE="${chunk_start}" END_DATE="${chunk_end}" \
+        EXTRA_ARGS="--require-manifest --manifest-uri s3://${BUCKET}/${WAREHOUSE_PREFIX:-iceberg-warehouse}/manifests/gold/${chunk_run}.json"
+done < "${OUT_DIR}/gold_chunks.csv"
 make serving-bench BUCKET="${BUCKET}" AWS_REGION="${AWS_REGION}" \
     TARGET_DATE="${START_DATE}" \
     | tee "${OUT_DIR}/raw_vs_preagg.md"
