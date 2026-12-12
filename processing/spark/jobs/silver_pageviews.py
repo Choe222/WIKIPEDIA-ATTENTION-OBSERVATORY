@@ -206,6 +206,8 @@ def transform_raw_to_silver_with_metrics(
 
     raw_df = (
         spark.read.option("sep", " ")
+        .option("quote", "")
+        .option("escape", "")
         .option("mode", "PERMISSIVE")
         .option("columnNameOfCorruptRecord", "_corrupt_record")
         .schema(raw_schema)
@@ -476,51 +478,80 @@ def write_silver_hours_atomically(
 ) -> None:
     """Atomically replace strictly `processed_hours` (or `[start, end]`) in a single Iceberg commit.
 
-    Uses Iceberg v2 copy-on-write row-level DML (`MERGE INTO` or single `DELETE FROM` when empty)
-    so compacted multi-hour Parquet files are safely rewritten without partial-file filter errors
-    and without splitting DELETE + INSERT across two snapshots.
+    Uses a direct Iceberg append fast-path when target hours are empty and partition-pruned
+    single-commit `MERGE INTO` / `DELETE FROM` otherwise, persisting `silver_df` once on disk
+    so normalization and aggregation never execute twice.
     """
     spark = silver_df.sparkSession
-    if silver_df.isEmpty():
-        delete_pred = build_silver_hour_predicate(
-            start, end, processed_hours=processed_hours, column="event_hour"
-        )
-        run_with_iceberg_retry(
-            lambda: spark.sql(f"DELETE FROM {table_name} WHERE {delete_pred}"),
-            max_retries=max_retries,
-        )
-        return
+    persisted = False
+    if hasattr(silver_df, "persist") and hasattr(silver_df, "unpersist"):
+        silver_df = silver_df.persist(StorageLevel.DISK_ONLY)
+        persisted = True
 
-    merge_pred = build_silver_hour_predicate(
-        start, end, processed_hours=processed_hours, column="target.event_hour"
-    )
-    stage_view = f"_silver_stage_{uuid.uuid4().hex}"
-    staged = silver_df.sortWithinPartitions("language", "page_title")
-    staged.createOrReplaceTempView(stage_view)
     try:
-        merge_sql = f"""
-        MERGE INTO {table_name} AS target
-        USING {stage_view} AS source
-        ON target.event_hour = source.event_hour
-           AND target.language = source.language
-           AND target.platform = source.platform
-           AND target.page_title = source.page_title
-        WHEN MATCHED THEN UPDATE SET
-            target.view_count = source.view_count,
-            target.ingested_at = source.ingested_at
-        WHEN NOT MATCHED THEN INSERT (
-            event_hour, language, platform, page_title, view_count, ingested_at
-        ) VALUES (
-            source.event_hour, source.language, source.platform, source.page_title,
-            source.view_count, source.ingested_at
+        is_empty = silver_df.isEmpty()
+        if is_empty:
+            delete_pred = build_silver_hour_predicate(
+                start, end, processed_hours=processed_hours, column="event_hour"
+            )
+            run_with_iceberg_retry(
+                lambda: spark.sql(f"DELETE FROM {table_name} WHERE {delete_pred}"),
+                max_retries=max_retries,
+            )
+            return
+
+        if hasattr(spark, "table"):
+            target_existing = spark.table(table_name).filter(
+                (F.col("event_hour") >= F.lit(start))
+                & (F.col("event_hour") <= F.lit(end))
+            )
+            if processed_hours:
+                target_existing = target_existing.filter(
+                    F.col("event_hour").isin(*[F.lit(h) for h in processed_hours])
+                )
+            if target_existing.isEmpty():
+                run_with_iceberg_retry(
+                    lambda: silver_df.sortWithinPartitions("language", "page_title")
+                    .writeTo(table_name)
+                    .append(),
+                    max_retries=max_retries,
+                )
+                return
+
+        merge_pred = build_silver_hour_predicate(
+            start, end, processed_hours=processed_hours, column="target.event_hour"
         )
-        WHEN NOT MATCHED BY SOURCE
-            AND {merge_pred}
-            THEN DELETE
-        """
-        run_with_iceberg_retry(lambda: spark.sql(merge_sql), max_retries=max_retries)
+        stage_view = f"_silver_stage_{uuid.uuid4().hex}"
+        staged = silver_df.sortWithinPartitions("language", "page_title")
+        staged.createOrReplaceTempView(stage_view)
+        try:
+            merge_sql = f"""
+            MERGE INTO {table_name} AS target
+            USING {stage_view} AS source
+            ON {merge_pred}
+               AND target.event_hour = source.event_hour
+               AND target.language = source.language
+               AND target.platform = source.platform
+               AND target.page_title = source.page_title
+            WHEN MATCHED THEN UPDATE SET
+                target.view_count = source.view_count,
+                target.ingested_at = source.ingested_at
+            WHEN NOT MATCHED THEN INSERT (
+                event_hour, language, platform, page_title, view_count, ingested_at
+            ) VALUES (
+                source.event_hour, source.language, source.platform, source.page_title,
+                source.view_count, source.ingested_at
+            )
+            WHEN NOT MATCHED BY SOURCE
+                AND {merge_pred}
+                THEN DELETE
+            """
+            run_with_iceberg_retry(lambda: spark.sql(merge_sql), max_retries=max_retries)
+        finally:
+            spark.catalog.dropTempView(stage_view)
     finally:
-        spark.catalog.dropTempView(stage_view)
+        if persisted:
+            silver_df.unpersist()
 
 
 def ensure_silver_table(
@@ -709,16 +740,14 @@ def main(argv: list[str] | None = None) -> int:
                 int(r.corrupt_raw),
             )
 
-        target_filtered = (
-            spark.table(args.table).filter(
+        target_filtered = spark.table(args.table).filter(
+            (F.col("event_hour") >= F.lit(args.start))
+            & (F.col("event_hour") <= F.lit(args.end))
+        )
+        if processed_hours:
+            target_filtered = target_filtered.filter(
                 F.col("event_hour").isin(*[F.lit(h) for h in processed_hours])
             )
-            if processed_hours
-            else spark.table(args.table).filter(
-                (F.col("event_hour") >= F.lit(args.start))
-                & (F.col("event_hour") <= F.lit(args.end))
-            )
-        )
         written_rows_by_hour: dict[datetime, int] = {}
         row_count = 0
         for r in target_filtered.groupBy("event_hour").agg(F.count("*").alias("cnt")).collect():

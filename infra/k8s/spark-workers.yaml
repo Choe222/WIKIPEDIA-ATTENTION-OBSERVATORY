@@ -58,18 +58,29 @@ spec:
               value: "2"
             - name: SPARK_WORKER_MEMORY
               value: "4500m"
+            - name: SPARK_WORKER_DIR
+              value: "/tmp/spark-work"
+            - name: SPARK_LOCAL_DIRS
+              value: "/tmp/spark-local"
             - name: SPARK_NO_DAEMONIZE
               value: "true"
           command:
             - /bin/bash
             - -c
             - >
+              mkdir -p /tmp/spark-work /tmp/spark-local &&
               exec /opt/spark/bin/spark-class
               org.apache.spark.deploy.worker.Worker
               --cores "${SPARK_WORKER_CORES}"
               --memory "${SPARK_WORKER_MEMORY}"
+              --work-dir /tmp/spark-work
               --webui-port 8081
               "spark://${SPARK_MASTER_HOST}:7077"
+          volumeMounts:
+            - name: spark-work
+              mountPath: /tmp/spark-work
+            - name: spark-local
+              mountPath: /tmp/spark-local
           ports:
             - containerPort: 8081
               name: webui
@@ -85,3 +96,8 @@ spec:
             limits:
               cpu: "2000m"
               memory: "5200Mi"
+      volumes:
+        - name: spark-work
+          emptyDir: {}
+        - name: spark-local
+          emptyDir: {}

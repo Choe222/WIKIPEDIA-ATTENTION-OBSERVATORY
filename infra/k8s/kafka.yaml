@@ -67,13 +67,11 @@ spec:
             - containerPort: 19092
               name: private
           readinessProbe:
-            exec:
-              command:
-                - /bin/sh
-                - -c
-                - /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server 127.0.0.1:9092 >/dev/null 2>&1
+            tcpSocket:
+              port: 19092
             initialDelaySeconds: 10
             periodSeconds: 5
+            timeoutSeconds: 3
           resources:
             requests:
               cpu: "250m"

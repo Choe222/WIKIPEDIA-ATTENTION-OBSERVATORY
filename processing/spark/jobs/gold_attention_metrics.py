@@ -1194,6 +1194,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="",
         help="Optional local JSON path for the committed publication manifest",
     )
+    parser.add_argument(
+        "--storage-level",
+        default="MEMORY_AND_DISK",
+        choices=["MEMORY_AND_DISK", "DISK_ONLY"],
+        help="Spark persistence storage level for intermediate silver/hourly DataFrames",
+    )
     return parser.parse_args(argv)
 
 
@@ -1253,13 +1259,19 @@ def main(argv: list[str] | None = None) -> int:
     try:
         ensure_gold_tables(spark)
 
+        storage_level = (
+            StorageLevel.DISK_ONLY
+            if args.storage_level == "DISK_ONLY"
+            else StorageLevel.MEMORY_AND_DISK
+        )
+
         silver_df = (
             spark.table(args.silver_table)
             .filter(
                 (F.col("event_hour") >= F.lit(read_start_ts))
                 & (F.col("event_hour") < F.lit(read_end_ts))
             )
-            .persist(StorageLevel.MEMORY_AND_DISK)
+            .persist(storage_level)
         )
 
         coverage = collect_silver_coverage(
@@ -1278,7 +1290,7 @@ def main(argv: list[str] | None = None) -> int:
 
         hourly_pages = build_hourly_pages(
             silver_df, args.start_date, args.end_date
-        ).persist(StorageLevel.MEMORY_AND_DISK)
+        ).persist(storage_level)
 
         written_snapshots: dict[str, int] = {}
 

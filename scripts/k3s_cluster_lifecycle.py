@@ -15,12 +15,29 @@ import time
 from typing import Any
 
 
-ON_DEMAND_M6I_LARGE_USD_HR = 0.12  # ap-southeast-2 conservative reference (~$0.115/hr)
+ON_DEMAND_USD_HR = {
+    "t3.medium": 0.0528,
+    "m6i.large": 0.12,
+    "m7i-flex.large": 0.1197,
+    "m6i.xlarge": 0.24,
+    "m6i.2xlarge": 0.48,
+    "r6i.large": 0.1512,
+    "r6a.large": 0.1361,
+    "r7i.large": 0.1588,
+    "r5.large": 0.151,
+    "c6i.large": 0.102,
+    "c6i.xlarge": 0.204,
+}
 VCPU_PER_INSTANCE = {
     "t3.medium": 2,
     "m6i.large": 2,
+    "m7i-flex.large": 2,
     "m6i.xlarge": 4,
     "m6i.2xlarge": 8,
+    "r6i.large": 2,
+    "r6a.large": 2,
+    "r7i.large": 2,
+    "r5.large": 2,
     "c6i.large": 2,
     "c6i.xlarge": 4,
 }
@@ -46,7 +63,8 @@ def build_cluster_plan(
     total_nodes = 1 + int(worker_count)
     vcpus_per_node = VCPU_PER_INSTANCE.get(instance_type, 2)
     total_vcpus = total_nodes * vcpus_per_node
-    hourly_compute_usd = round(total_nodes * ON_DEMAND_M6I_LARGE_USD_HR, 4)
+    per_node_usd = ON_DEMAND_USD_HR.get(instance_type, 0.12)
+    hourly_compute_usd = round(total_nodes * per_node_usd, 4)
     ceiling_hours = round(auto_shutdown_minutes / 60.0, 2)
     return {
         "dry_run": True,

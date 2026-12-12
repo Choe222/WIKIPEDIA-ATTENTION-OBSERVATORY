@@ -36,7 +36,7 @@ spec:
             - streamlit
             - run
             - /app/dashboard.py
-            - --server.address=127.0.0.1
+            - --server.address=0.0.0.0
             - --server.port=8501
             - --server.headless=true
           ports:

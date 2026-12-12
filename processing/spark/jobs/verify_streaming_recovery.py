@@ -155,10 +155,16 @@ def compute_events_reconciliation(
 
     events_df = spark.table(events_table)
     if completions_table:
-        from processing.spark.jobs.stream_pageviews import (
-            EMPTY_CANONICAL_CHECKSUM,
-            compute_spark_canonical_checksum,
-        )
+        try:
+            from jobs.stream_pageviews import (
+                EMPTY_CANONICAL_CHECKSUM,
+                compute_spark_canonical_checksum,
+            )
+        except ModuleNotFoundError:
+            from processing.spark.jobs.stream_pageviews import (
+                EMPTY_CANONICAL_CHECKSUM,
+                compute_spark_canonical_checksum,
+            )
 
         comp_rank = Window.partitionBy("event_hour", "source_version").orderBy(
             F.col("source_revision").desc(), F.col("emitted_at").desc()
