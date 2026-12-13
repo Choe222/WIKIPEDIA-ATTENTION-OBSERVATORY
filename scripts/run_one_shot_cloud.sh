@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Autonomous one-shot AWS cloud experiment runner (C0-C6) designed to complete in < 10h
-# within an explicit <= $100 USD budget and shut down the EC2 coordinator on completion.
+# within a configured budget and shut down the EC2 coordinator on completion.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,8 +23,19 @@ if [[ -z "${AWS_PROFILE+x}" ]]; then
     fi
 fi
 
-BUDGET_USD="${BUDGET_USD:-100}"
-MAX_COMPUTE_USD="${MAX_COMPUTE_USD:-80.00}"
+: "${BUDGET_USD:?Set BUDGET_USD for this run}"
+MAX_COMPUTE_USD=$("${PYTHON_BIN}" - "${BUDGET_USD}" "${MAX_COMPUTE_USD:-}" <<'PYTHON'
+import math
+import sys
+from scripts.experiment_plan import PLANNED_MAX_SHARE
+
+budget = float(sys.argv[1])
+compute = float(sys.argv[2]) if sys.argv[2] else budget * PLANNED_MAX_SHARE
+if not math.isfinite(budget) or not 0 < compute <= budget:
+    raise SystemExit("Expected a finite budget and 0 < MAX_COMPUTE_USD <= BUDGET_USD")
+print(compute)
+PYTHON
+)
 MAX_RUNTIME_MINUTES="${MAX_RUNTIME_MINUTES:-540}"  # 9h hard cap (< 10h)
 RUN_ID="${RUN_ID:-oneshot-$(date -u +%Y%m%dT%H%M%SZ)}"
 START_DATE="${START_DATE:-2026-11-01}"

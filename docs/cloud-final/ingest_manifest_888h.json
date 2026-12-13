@@ -1,0 +1,13 @@
+{
+  "chunks": 5,
+  "expected_hours": 888,
+  "totals": {
+    "total_rows": 4689205588,
+    "kept_rows": 1747147891,
+    "original_hours": 888,
+    "total_original_bytes": 41323389715,
+    "total_raw_bytes": 50600119795,
+    "total_compressed_bytes": 14161193395
+  },
+  "all_originals_present": true
+}

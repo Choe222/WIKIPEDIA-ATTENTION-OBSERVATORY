@@ -15,44 +15,13 @@ import uuid
 from pyspark import StorageLevel
 from pyspark.sql import DataFrame, SparkSession, functions as F, types as T
 
-try:
-    from processing.common.normalization import (
-        ALLOWED_DOMAINS,
-        EXCLUDED_NAMESPACE_PREFIXES,
-        EXCLUDED_NAMESPACE_REGEX,
-        INVALID_PERCENT_ESCAPE_REGEX,
-    )
-except ImportError:  # Standalone single-file EMR Serverless submit fallback
-    ALLOWED_DOMAINS = ("en", "en.m", "vi", "vi.m")
-    EXCLUDED_NAMESPACE_PREFIXES = (
-        "Special:",
-        "File:",
-        "User:",
-        "User_talk:",
-        "Talk:",
-        "Wikipedia:",
-        "Wikipedia_talk:",
-        "Help:",
-        "Portal:",
-        "Template:",
-        "Category:",
-        "Module:",
-        "MediaWiki:",
-        "Draft:",
-        "Đặc_biệt:",
-        "Tập_tin:",
-        "Thành_viên:",
-        "Thảo_luận:",
-        "Thảo_luận_Thành_viên:",
-        "Thể_loại:",
-        "Bản_mẫu:",
-        "Trợ_giúp:",
-        "Cổng_thông_tin:",
-    )
-    EXCLUDED_NAMESPACE_REGEX = (
-        "^(?:" + "|".join(re.escape(p) for p in EXCLUDED_NAMESPACE_PREFIXES) + ")"
-    )
-    INVALID_PERCENT_ESCAPE_REGEX = r"%(?![0-9A-Fa-f]{2})"
+from processing.common.normalization import (
+    ALLOWED_DOMAINS,
+    EXCLUDED_NAMESPACE_PREFIXES,
+    EXCLUDED_NAMESPACE_REGEX,
+    INVALID_PERCENT_ESCAPE_REGEX,
+)
+from processing.common.s3a import apply_s3a_configs
 
 logging.basicConfig(
     level=logging.INFO,
@@ -165,15 +134,7 @@ def create_spark_session(
             "spark.sql.catalog.lakehouse.warehouse", warehouse_path
         )
         if warehouse_path.startswith("s3a://"):
-            builder = (
-                builder.config(
-                    "spark.hadoop.fs.s3a.aws.credentials.provider",
-                    "com.amazonaws.auth.DefaultAWSCredentialsProviderChain",
-                )
-                .config("spark.hadoop.fs.s3a.endpoint", f"s3.{region}.amazonaws.com")
-                .config("spark.hadoop.fs.s3a.endpoint.region", region)
-                .config("spark.hadoop.fs.s3a.fast.upload", "true")
-            )
+            builder = apply_s3a_configs(builder, region, fast_upload=True)
     return builder.getOrCreate()
 
 

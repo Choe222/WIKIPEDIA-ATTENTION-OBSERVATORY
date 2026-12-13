@@ -1,0 +1,80 @@
+=== [CONTAINER TEST 1/2] Spark + Iceberg (tests/test_silver_and_gold_spark.py) ===
+============================= test session starts ==============================
+platform linux -- Python 3.8.10, pytest-8.3.5, pluggy-1.5.0 -- /usr/bin/python3
+cachedir: /tmp/.pytest_cache
+rootdir: /workspace
+collecting ... collected 18 items
+
+tests/test_silver_and_gold_spark.py::test_t5_silver_copy_on_write_properties_and_ensure_silver_table PASSED [  5%]
+tests/test_silver_and_gold_spark.py::test_t5_silver_sql_builders_and_single_commit_partial_preservation PASSED [ 11%]
+tests/test_silver_and_gold_spark.py::test_t5_run_with_iceberg_retry_bounded_on_commit_failed_exception PASSED [ 16%]
+tests/test_silver_and_gold_spark.py::test_t4_silver_hourly_coverage_markers_covered_vs_zero_view PASSED [ 22%]
+tests/test_silver_and_gold_spark.py::test_silver_hourly_overwrite_preserves_other_hours_and_deletes_vanished_keys PASSED [ 27%]
+tests/test_silver_and_gold_spark.py::test_t5_compacted_multi_hour_file_overwrite_empty_partial_and_concurrent_writers PASSED [ 33%]
+tests/test_silver_and_gold_spark.py::test_t6_streaming_multi_trigger_replay_correction_late_and_restart PASSED [ 38%]
+tests/test_silver_and_gold_spark.py::test_p1_spark_canonical_checksum_matches_python_bit_for_bit PASSED [ 44%]
+tests/test_silver_and_gold_spark.py::test_p1_out_of_order_completion_partial_correction_empty_and_old_revision_replay PASSED [ 50%]
+tests/test_silver_and_gold_spark.py::test_p1_journal_crash_recovery_without_new_kafka_messages PASSED [ 55%]
+tests/test_silver_and_gold_spark.py::test_p1_batch_silver_vs_stream_parity_on_shared_fixtures PASSED [ 61%]
+tests/test_silver_and_gold_spark.py::test_p3_stream_aggregates_manifest_and_empty_correction PASSED [ 66%]
+tests/test_silver_and_gold_spark.py::test_silver_counts_corrupt_raw_rows PASSED [ 72%]
+tests/test_silver_and_gold_spark.py::test_gold_peak_hourly_views_sums_desktop_and_mobile PASSED [ 77%]
+tests/test_silver_and_gold_spark.py::test_gold_causal_burst_classification_matches_chunked_vs_full_run_across_midnight PASSED [ 83%]
+tests/test_silver_and_gold_spark.py::test_e02_storage_layout_benchmark_pruning_stats PASSED [ 88%]
+tests/test_silver_and_gold_spark.py::test_benchmark_compute_optimization_aqe_and_partitions_equivalence PASSED [ 94%]
+tests/test_silver_and_gold_spark.py::test_gold_certify_only_publishes_full_range_manifest_without_recompute PASSED [100%]
+
+======================== 18 passed in 121.63s (0:02:01) ========================
+=== [CONTAINER TEST 2/2] ClickHouse Live Integration (tests/test_clickhouse_live_integration.py) ===
+============================= test session starts ==============================
+platform linux -- Python 3.12.16, pytest-9.2.0, pluggy-1.7.0 -- /usr/local/bin/python3.12
+cachedir: /tmp/.pytest_cache
+rootdir: /workspace
+collecting ... collected 6 items
+
+tests/test_clickhouse_live_integration.py::test_bursts_preserve_two_hours_with_same_score_after_optimize PASSED [ 16%]
+tests/test_clickhouse_live_integration.py::test_atomic_replace_partition_crash_safety_and_empty_day_drop_live PASSED [ 33%]
+tests/test_clickhouse_live_integration.py::test_live_t2_v1_to_v2_migration_and_rollback PASSED [ 50%]
+tests/test_clickhouse_live_integration.py::test_live_t1_generation_swap_concurrent_readers_and_gc PASSED [ 66%]
+tests/test_clickhouse_live_integration.py::test_live_p3_stream_generation_isolation_noop_crash_rollback_and_gc PASSED [ 83%]
+tests/test_clickhouse_live_integration.py::test_live_q04_query_suite_and_e01_same_engine_with_storage_stats PASSED [100%]
+
+=============================== warnings summary ===============================
+../usr/local/lib/python3.12/site-packages/pyiceberg/expressions/parser.py:71
+  /usr/local/lib/python3.12/site-packages/pyiceberg/expressions/parser.py:71: PyparsingDeprecationWarning: 'enablePackrat' deprecated - use 'enable_packrat'
+    ParserElement.enablePackrat()
+
+../usr/local/lib/python3.12/site-packages/pyiceberg/table/metadata.py:354
+  /usr/local/lib/python3.12/site-packages/pyiceberg/table/metadata.py:354: PydanticDeprecatedSince212: Using `@model_validator` with mode='after' on a classmethod is deprecated. Instead, use an instance method. See the documentation at https://pydantic.dev/docs/validation/2.14/concepts/validators/#model-after-validator. Deprecated in Pydantic V2.12 to be removed in V3.0.
+    @model_validator(mode="after")
+
+../usr/local/lib/python3.12/site-packages/pyiceberg/table/metadata.py:484
+  /usr/local/lib/python3.12/site-packages/pyiceberg/table/metadata.py:484: PydanticDeprecatedSince212: Using `@model_validator` with mode='after' on a classmethod is deprecated. Instead, use an instance method. See the documentation at https://pydantic.dev/docs/validation/2.14/concepts/validators/#model-after-validator. Deprecated in Pydantic V2.12 to be removed in V3.0.
+    @model_validator(mode="after")
+
+../usr/local/lib/python3.12/site-packages/pyiceberg/table/metadata.py:488
+  /usr/local/lib/python3.12/site-packages/pyiceberg/table/metadata.py:488: PydanticDeprecatedSince212: Using `@model_validator` with mode='after' on a classmethod is deprecated. Instead, use an instance method. See the documentation at https://pydantic.dev/docs/validation/2.14/concepts/validators/#model-after-validator. Deprecated in Pydantic V2.12 to be removed in V3.0.
+    @model_validator(mode="after")
+
+../usr/local/lib/python3.12/site-packages/pyiceberg/table/metadata.py:492
+  /usr/local/lib/python3.12/site-packages/pyiceberg/table/metadata.py:492: PydanticDeprecatedSince212: Using `@model_validator` with mode='after' on a classmethod is deprecated. Instead, use an instance method. See the documentation at https://pydantic.dev/docs/validation/2.14/concepts/validators/#model-after-validator. Deprecated in Pydantic V2.12 to be removed in V3.0.
+    @model_validator(mode="after")
+
+../usr/local/lib/python3.12/site-packages/pyiceberg/table/metadata.py:496
+  /usr/local/lib/python3.12/site-packages/pyiceberg/table/metadata.py:496: PydanticDeprecatedSince212: Using `@model_validator` with mode='after' on a classmethod is deprecated. Instead, use an instance method. See the documentation at https://pydantic.dev/docs/validation/2.14/concepts/validators/#model-after-validator. Deprecated in Pydantic V2.12 to be removed in V3.0.
+    @model_validator(mode="after")
+
+tests/test_clickhouse_live_integration.py: 33 warnings
+  /usr/local/lib/python3.12/site-packages/clickhouse_connect/datatypes/temporal.py:196: DeprecationWarning: datetime.datetime.utcfromtimestamp() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.fromtimestamp(timestamp, datetime.UTC).
+    dt_sec = dt_from(seconds)
+
+tests/test_clickhouse_live_integration.py::test_live_q04_query_suite_and_e01_same_engine_with_storage_stats
+tests/test_clickhouse_live_integration.py::test_live_q04_query_suite_and_e01_same_engine_with_storage_stats
+tests/test_clickhouse_live_integration.py::test_live_q04_query_suite_and_e01_same_engine_with_storage_stats
+  /usr/local/lib/python3.12/site-packages/clickhouse_connect/driver/dataconv.py:33: DeprecationWarning: datetime.datetime.utcfromtimestamp() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.fromtimestamp(timestamp, datetime.UTC).
+    return [fts(ts) for ts in src_array]
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+======================== 6 passed, 42 warnings in 3.89s ========================
+
+Warning: Permanently added '<redacted-ip>' (ED25519) to the list of known hosts.

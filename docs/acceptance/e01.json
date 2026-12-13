@@ -1,0 +1,288 @@
+{
+  "generation": {
+    "run_id": "gold-local-20261212T101145Z",
+    "generation_id": "gen-20261212T102347Z-0ddf7c",
+    "table_prefix": "pub_g_20261212T102347_0ddf7c_",
+    "published_at": "2026-12-12 10:23:47.322000",
+    "start_date": "2026-11-01",
+    "end_date": "2026-11-01",
+    "cutoff_hour": "2026-11-01T23:00:00Z",
+    "publication_status": "final",
+    "coverage_status": "complete",
+    "expected_hours": 24,
+    "available_hours": 24,
+    "manifest_uri": "gold.json",
+    "status": "COMMITTED",
+    "snapshots_json": "{\"attention_bursts\": 6766553331045276593, \"hourly_traffic_summary\": 1112142040408002864, \"pageviews_daily\": 7524101178316050574, \"pageviews_hourly_top\": 985978477439906443}"
+  },
+  "day": "2026-11-01",
+  "queries": {
+    "raw_q1_top_pages": {
+      "raw": {
+        "rows": [
+          [
+            "Main_Page",
+            3765122
+          ],
+          [
+            "Haley_Stevens",
+            318383
+          ],
+          [
+            "Patrick_Stewart",
+            212450
+          ],
+          [
+            ".xxx",
+            199074
+          ],
+          [
+            "Tung_Tung_Tung_Sahur",
+            192366
+          ],
+          [
+            "Nidhi_Razdan",
+            190434
+          ],
+          [
+            "Gabby_Williams",
+            178744
+          ],
+          [
+            "Inde_Navarrette",
+            139906
+          ],
+          [
+            "Heidi_Klum",
+            139179
+          ],
+          [
+            "Deaths_in_2026",
+            134702
+          ],
+          [
+            "Elizabeth_Holmes",
+            134355
+          ],
+          [
+            "Ciara_Mageean",
+            133639
+          ],
+          [
+            "Abdul_El-Sayed",
+            127772
+          ],
+          [
+            "Jailer_2",
+            115882
+          ],
+          [
+            "Ansel_Adams",
+            113184
+          ],
+          [
+            "Halloween",
+            102457
+          ],
+          [
+            "Sanjay_Gupta_(director)",
+            99878
+          ],
+          [
+            "Omar_Abdullah",
+            97011
+          ],
+          [
+            "You_Can_See_Everything",
+            93481
+          ],
+          [
+            "Obsession_(2025_film)",
+            92372
+          ]
+        ],
+        "seconds": 133.3863322670004
+      },
+      "ch_rows": [
+        [
+          "Main_Page",
+          3765122
+        ],
+        [
+          "Haley_Stevens",
+          318383
+        ],
+        [
+          "Patrick_Stewart",
+          212450
+        ],
+        [
+          ".xxx",
+          199074
+        ],
+        [
+          "Tung_Tung_Tung_Sahur",
+          192366
+        ],
+        [
+          "Nidhi_Razdan",
+          190434
+        ],
+        [
+          "Gabby_Williams",
+          178744
+        ],
+        [
+          "Inde_Navarrette",
+          139906
+        ],
+        [
+          "Heidi_Klum",
+          139179
+        ],
+        [
+          "Deaths_in_2026",
+          134702
+        ],
+        [
+          "Elizabeth_Holmes",
+          134355
+        ],
+        [
+          "Ciara_Mageean",
+          133639
+        ],
+        [
+          "Abdul_El-Sayed",
+          127772
+        ],
+        [
+          "Jailer_2",
+          115882
+        ],
+        [
+          "Ansel_Adams",
+          113184
+        ],
+        [
+          "Halloween",
+          102457
+        ],
+        [
+          "Sanjay_Gupta_(director)",
+          99878
+        ],
+        [
+          "Omar_Abdullah",
+          97011
+        ],
+        [
+          "You_Can_See_Everything",
+          93481
+        ],
+        [
+          "Obsession_(2025_film)",
+          92372
+        ]
+      ],
+      "first_ms": 15.12366099996143,
+      "median_next_three_ms": 15.287842999896384,
+      "match": true
+    },
+    "raw_q2_traffic_summary": {
+      "raw": {
+        "rows": {
+          "en": {
+            "total_views": 186932954,
+            "desktop_views": 47831258,
+            "mobile_views": 139101696,
+            "page_count": 5748300
+          },
+          "vi": {
+            "total_views": 1061478,
+            "desktop_views": 272023,
+            "mobile_views": 789455,
+            "page_count": 133768
+          }
+        },
+        "seconds": 135.88573829000052
+      },
+      "ch_rows": [
+        [
+          "en",
+          186932954,
+          47831258,
+          139101696,
+          5748300
+        ],
+        [
+          "vi",
+          1061478,
+          272023,
+          789455,
+          133768
+        ]
+      ],
+      "first_ms": 5.6240949998027645,
+      "median_next_three_ms": 3.357231000336469,
+      "match": true
+    },
+    "raw_q3_long_tail": {
+      "raw": {
+        "rows": {
+          "1-9": 4241243,
+          "10-99": 1244966,
+          "100-999": 237837,
+          "1000+": 24254
+        },
+        "seconds": 128.2518571820001
+      },
+      "ch_rows": [
+        [
+          "1000+",
+          24254
+        ],
+        [
+          "1-9",
+          4241243
+        ],
+        [
+          "100-999",
+          237837
+        ],
+        [
+          "10-99",
+          1244966
+        ]
+      ],
+      "first_ms": 59.38627199975599,
+      "median_next_three_ms": 66.17108400132565,
+      "match": true
+    }
+  },
+  "same_engine": {
+    "target_date": "2026-11-01",
+    "iterations": 5,
+    "rows_match": true,
+    "row_count": 2,
+    "detail_median_ms": 86.228,
+    "preagg_median_ms": 4.277,
+    "detail_mean_ms": 85.945,
+    "preagg_mean_ms": 4.465,
+    "detail_read_rows": 5882068,
+    "detail_read_bytes": 158815836,
+    "preagg_read_rows": 2,
+    "preagg_read_bytes": 70,
+    "build_refresh_seconds": null,
+    "speedup": 20.16,
+    "storage_stats": {
+      "detail_table": "pub_g_20261212T102347_0ddf7c_gold_pageviews_daily",
+      "preagg_table": "pub_g_20261212T102347_0ddf7c_daily_traffic_summary",
+      "detail_rows": 5882068,
+      "detail_bytes": 146648669,
+      "preagg_rows": 2,
+      "preagg_bytes": 760,
+      "storage_overhead_ratio": 5e-06
+    }
+  }
+}

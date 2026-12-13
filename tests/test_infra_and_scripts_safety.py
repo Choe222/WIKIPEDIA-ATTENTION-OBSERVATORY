@@ -1043,6 +1043,8 @@ def test_r5_excluded_reference_files_never_tracked_or_staged():
         "somenotes.md",
         "architecture.pdf",
         "task.md",
+        "agent_prompt.md",
+        "BDSP_6_Project_Topics_2026.pdf",
         "wikipedia_attention_observatory.md",
     }
 
@@ -1060,7 +1062,9 @@ def test_r5_excluded_reference_files_never_tracked_or_staged():
     for label, paths in (("tracked", tracked), ("staged", staged)):
         for p in paths:
             assert p not in excluded_exact, f"Forbidden R5 file {p} is {label} in Git"
-            assert not p.startswith("docs/"), f"Forbidden R5 docs/ path {p} is {label} in Git"
+            assert not p.startswith((".agent/", ".agents/", "results/")), (
+                f"Forbidden R5 internal path {p} is {label} in Git"
+            )
 
 
 def test_expired_lease_cannot_be_resurrected_without_new_fence():

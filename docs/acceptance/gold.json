@@ -1,0 +1,43 @@
+{
+  "available_hours": 24,
+  "catalog_type": "hadoop",
+  "coverage_status": "complete",
+  "cutoff_hour": "2026-11-01T23:00:00Z",
+  "end_date": "2026-11-01",
+  "expected_hours": 24,
+  "expected_through_cutoff_hours": 24,
+  "missing_hours": [],
+  "publication_status": "final",
+  "published_at": "2026-12-12T10:17:31Z",
+  "run_id": "gold-local-20261212T101145Z",
+  "schema_version": 2,
+  "start_date": "2026-11-01",
+  "status": "COMMITTED",
+  "tables": {
+    "attention_bursts": {
+      "row_count": 0,
+      "snapshot_id": 6766553331045276593,
+      "table": "lakehouse.gold.attention_bursts"
+    },
+    "hourly_traffic_summary": {
+      "row_count": 48,
+      "snapshot_id": 1112142040408002864,
+      "table": "lakehouse.gold.hourly_traffic_summary",
+      "total_views": 187994432
+    },
+    "pageviews_daily": {
+      "row_count": 5882068,
+      "snapshot_id": 7524101178316050574,
+      "table": "lakehouse.gold.pageviews_daily",
+      "total_views": 187994432
+    },
+    "pageviews_hourly_top": {
+      "row_count": 2400,
+      "snapshot_id": 985978477439906443,
+      "table": "lakehouse.gold.pageviews_hourly_top"
+    }
+  },
+  "unpublished_hours": [],
+  "warehouse_root": "file:///data/warehouse",
+  "zero_view_hours": []
+}

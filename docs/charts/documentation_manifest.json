@@ -1,0 +1,48 @@
+{
+  "run": "k3s-linode-20261213T021810Z",
+  "cloud_final_run": "k3s-linode-20261213T021810Z",
+  "input_sha256": {
+    "e01_raw_vs_preagg.json": "085d625e9ed2d84119a3f8450a1f2b3290855ebfbea87dc9081e8b65cd9bf05d",
+    "storage_layout.json": "f662cf50e900293179746dbea4c96257774b93d51f98030d7bcbf2758949bca5",
+    "batch_scaleout_fixed_shuffle.csv": "dce135178f2f7685acfc86efe607fb0e7b61d7128ba36ae758fd3d13a0be54aa",
+    "e04_stages_meta.jsonl": "82a89bbe279430184e35d6d1bc02f32d683d29311f090d3ac1681f08855ddcf5",
+    "e04_distributed_lag.jsonl": "6522551c87edfae99861a70a8d322ac0d890067267a0fb6f89b1ecf7fbddfe73",
+    "e05_worker_recovery.json": "8ebc827c8eccafc8057d46bd458c31cff956bfec472353d9717e8c3e77263bfc",
+    "e05_driver_recovery.json": "4fce93783c83ffef9d890b54f6f9559896a0be01589484419a79ec8a4eae79e0",
+    "e05_broker_recovery.json": "dc3a44259a001fc93ff115a4fbf46ee8ff81b965d0d6468d4a88d51ac3873b68",
+    "volume_scaling_with_bytes.csv": "1fcf9b9d5cb6f31b40f382591f0580a38089f7f25cb880f2c58ef104c9aa6eef",
+    "compute_optimization.json": "af8f2f707fc87750cb58dcbe811996157ca3c6f57141610b7166320ef8d23607",
+    "sensitivity_168h_en.csv": "bdb8a631a47fcf524184650952efb89a7a785b01c41e1d87c5eb3c90e523e9b3",
+    "sensitivity_168h_vi.csv": "a053954aa6522153f4daa7931734c0c4366650f7d03753d7067775cad507e9c3"
+  },
+  "charts": [
+    "e01_raw_vs_preagg",
+    "e02_storage_layout",
+    "e03_batch_scaleout",
+    "e04_streaming_rate",
+    "e05_recovery",
+    "e06_volume_scaling",
+    "o02_o06_compute_optimization",
+    "a04_sensitivity"
+  ],
+  "scaleout_medians": [
+    {
+      "workers": 1,
+      "seconds": 131.0,
+      "speedup": 1.0,
+      "efficiency": 1.0
+    },
+    {
+      "workers": 2,
+      "seconds": 111.0,
+      "speedup": 1.1801801801801801,
+      "efficiency": 0.5900900900900901
+    },
+    {
+      "workers": 4,
+      "seconds": 105.0,
+      "speedup": 1.2476190476190476,
+      "efficiency": 0.3119047619047619
+    }
+  ]
+}

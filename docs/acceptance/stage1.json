@@ -1,0 +1,21 @@
+{
+  "enqueued": 3958,
+  "delivered": 3958,
+  "failed": 0,
+  "pending_after_flush": 0,
+  "completion_delivered": 1,
+  "expected_record_count": 3958,
+  "expected_total_views": 22837,
+  "canonical_checksum": "3e27771f4c2407a081a144be8d190856f272ec16f9eb9e392acfffab5c68090a",
+  "source_revision": 1,
+  "source_key": "subset/raw/pageviews/year=2026/month=11/day=01/hour=01/pageviews-20261101-010000.gz",
+  "coverage_scope": "subset",
+  "event_hour": "2026-11-01T01:00:00Z",
+  "effective_rate_eps": 20.0,
+  "speedup_factor": 0.0,
+  "start": 1797068599.8900774,
+  "end": 1797068797.7930238,
+  "stride": 450,
+  "target_eps": 20,
+  "sha256": "4246d0935a106d08603999f342d67a13e531b66c2b51b20e3dd30d96c04ccfcd"
+}

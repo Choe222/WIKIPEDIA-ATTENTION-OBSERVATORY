@@ -291,7 +291,6 @@ def test_dashboard_stream_mode_banner_error_transparency_and_isolation():
 
 def test_same_engine_clickhouse_detail_vs_preagg_benchmark(tmp_path, monkeypatch):
     import json
-    import sys
 
     stubs = _make_serving_stubs()
 
@@ -379,3 +378,28 @@ def test_same_engine_clickhouse_detail_vs_preagg_benchmark(tmp_path, monkeypatch
     payload = json.loads(out_json.read_text(encoding="utf-8"))
     assert payload["mode"] == "same_engine"
     assert payload["same_engine"]["detail_read_bytes"] == 2048000
+
+
+def test_archived_bursts_keep_original_metric_and_provenance():
+    import json
+    from pathlib import Path
+
+    archive = json.loads((Path(__file__).parents[1] / "serving/historical_bursts.json").read_text())
+    assert archive["run"] and archive["generation"]
+    for lang in ("en", "vi"):
+        assert archive[lang]
+        for row in archive[lang]:
+            assert row["growth_ratio"] == pytest.approx((row["hourly_views"] + 1) / (row["baseline_mean"] + 1))
+            assert row["z_score"] >= 3 and row["growth_ratio"] >= 2
+
+
+def test_dashboard_handles_connection_failure_before_query(monkeypatch):
+    dash = _import_with_stubs("serving.dashboard", _make_dashboard_stubs())
+
+    def unavailable():
+        raise ConnectionError("Connection refused")
+
+    monkeypatch.setattr(dash, "_new_client", unavailable)
+    for lookup in (dash.get_active_publication, dash.get_active_stream_publication):
+        state = lookup()
+        assert state.status == "error" and state.error_kind == "connection_error"

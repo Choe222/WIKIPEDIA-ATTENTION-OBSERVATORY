@@ -1,0 +1,228 @@
+{
+  "run": "k3s-m7i-20261211T182903Z",
+  "generation": "gen-20261212T032127Z-3dd793",
+  "en": [
+    {
+      "event_hour": "2026-11-05 20:00:00",
+      "page_title": "Main_Page",
+      "hourly_views": 419618,
+      "baseline_mean": 170340.19047619047,
+      "z_score": 7.938902406881073,
+      "growth_ratio": 2.46340300209803,
+      "attention_type": "short_lived",
+      "burst_duration_hours": 1,
+      "episode_count": 1
+    },
+    {
+      "event_hour": "2026-11-16 16:00:00",
+      "page_title": "Robert_Pattinson",
+      "hourly_views": 339119,
+      "baseline_mean": 889.3928571428571,
+      "z_score": 698.2694564327538,
+      "growth_ratio": 380.86558902571096,
+      "attention_type": "recurring",
+      "burst_duration_hours": 1,
+      "episode_count": 2
+    },
+    {
+      "event_hour": "2026-11-04 05:00:00",
+      "page_title": "Gina_Hinojosa",
+      "hourly_views": 293259,
+      "baseline_mean": 1431.357142857143,
+      "z_score": 38.5191390148695,
+      "growth_ratio": 204.7394404827208,
+      "attention_type": "recurring",
+      "burst_duration_hours": 11,
+      "episode_count": 3
+    },
+    {
+      "event_hour": "2026-11-16 17:00:00",
+      "page_title": "Robert_Pattinson",
+      "hourly_views": 213613,
+      "baseline_mean": 2901.25,
+      "z_score": 8.097504652208674,
+      "growth_ratio": 73.60289430614179,
+      "attention_type": "recurring",
+      "burst_duration_hours": 2,
+      "episode_count": 2
+    },
+    {
+      "event_hour": "2026-11-13 11:00:00",
+      "page_title": "Piracy",
+      "hourly_views": 201450,
+      "baseline_mean": 27.821428571428573,
+      "z_score": 20142.21785714286,
+      "growth_ratio": 6989.6257744733575,
+      "attention_type": "short_lived",
+      "burst_duration_hours": 1,
+      "episode_count": 1
+    },
+    {
+      "event_hour": "2026-11-15 13:00:00",
+      "page_title": "9/11",
+      "hourly_views": 195484,
+      "baseline_mean": 1951.1964285714287,
+      "z_score": 12.832593454569173,
+      "growth_ratio": 100.13592748095094,
+      "attention_type": "short_lived",
+      "burst_duration_hours": 6,
+      "episode_count": 1
+    },
+    {
+      "event_hour": "2026-11-02 03:00:00",
+      "page_title": "Susan_Saint_James",
+      "hourly_views": 193650,
+      "baseline_mean": 3634.3928571428573,
+      "z_score": 25.9509596780478,
+      "growth_ratio": 53.26824571916967,
+      "attention_type": "recurring",
+      "burst_duration_hours": 1,
+      "episode_count": 3
+    },
+    {
+      "event_hour": "2026-11-16 18:00:00",
+      "page_title": "Robert_Pattinson",
+      "hourly_views": 174311,
+      "baseline_mean": 4165.375,
+      "z_score": 5.550120908273497,
+      "growth_ratio": 41.83780864660526,
+      "attention_type": "recurring",
+      "burst_duration_hours": 3,
+      "episode_count": 2
+    },
+    {
+      "event_hour": "2026-11-04 06:00:00",
+      "page_title": "James_Talarico",
+      "hourly_views": 156898,
+      "baseline_mean": 4452.910714285715,
+      "z_score": 10.512439403878505,
+      "growth_ratio": 35.22724411532401,
+      "attention_type": "recurring",
+      "burst_duration_hours": 14,
+      "episode_count": 5
+    },
+    {
+      "event_hour": "2026-11-15 12:00:00",
+      "page_title": "9/11",
+      "hourly_views": 155814,
+      "baseline_mean": 1023.75,
+      "z_score": 16.72121411819448,
+      "growth_ratio": 152.05171993169066,
+      "attention_type": "short_lived",
+      "burst_duration_hours": 5,
+      "episode_count": 1
+    }
+  ],
+  "vi": [
+    {
+      "event_hour": "2026-11-12 05:00:00",
+      "page_title": "Lê_Quốc_Phong",
+      "hourly_views": 6094,
+      "baseline_mean": 24.48701298701299,
+      "z_score": 34.945105743583646,
+      "growth_ratio": 239.14140127388532,
+      "attention_type": "short_lived",
+      "burst_duration_hours": 2,
+      "episode_count": 1
+    },
+    {
+      "event_hour": "2026-11-25 03:00:00",
+      "page_title": "Trang_Chính",
+      "hourly_views": 6026,
+      "baseline_mean": 1493.1904761904761,
+      "z_score": 3.953461133047127,
+      "growth_ratio": 4.033622283128307,
+      "attention_type": "recurring",
+      "burst_duration_hours": 2,
+      "episode_count": 4
+    },
+    {
+      "event_hour": "2026-11-26 03:00:00",
+      "page_title": "Trang_Chính",
+      "hourly_views": 5969,
+      "baseline_mean": 1529.9940476190477,
+      "z_score": 3.448601443271127,
+      "growth_ratio": 3.899427309521125,
+      "attention_type": "recurring",
+      "burst_duration_hours": 2,
+      "episode_count": 5
+    },
+    {
+      "event_hour": "2026-11-25 09:00:00",
+      "page_title": "Trang_Chính",
+      "hourly_views": 5952,
+      "baseline_mean": 1514.220238095238,
+      "z_score": 3.6584290126844645,
+      "growth_ratio": 3.928801800775465,
+      "attention_type": "recurring",
+      "burst_duration_hours": 2,
+      "episode_count": 4
+    },
+    {
+      "event_hour": "2026-11-23 08:00:00",
+      "page_title": "Trang_Chính",
+      "hourly_views": 5807,
+      "baseline_mean": 1591.4166666666667,
+      "z_score": 3.589847955487848,
+      "growth_ratio": 3.647286618870689,
+      "attention_type": "recurring",
+      "burst_duration_hours": 1,
+      "episode_count": 6
+    },
+    {
+      "event_hour": "2026-11-26 02:00:00",
+      "page_title": "Trang_Chính",
+      "hourly_views": 5693,
+      "baseline_mean": 1521.220238095238,
+      "z_score": 3.301525781325425,
+      "growth_ratio": 3.7405888172429838,
+      "attention_type": "recurring",
+      "burst_duration_hours": 1,
+      "episode_count": 5
+    },
+    {
+      "event_hour": "2026-11-25 08:00:00",
+      "page_title": "Trang_Chính",
+      "hourly_views": 5615,
+      "baseline_mean": 1504.625,
+      "z_score": 3.463872171647795,
+      "growth_ratio": 3.7300124533001244,
+      "attention_type": "recurring",
+      "burst_duration_hours": 1,
+      "episode_count": 4
+    },
+    {
+      "event_hour": "2026-11-23 03:00:00",
+      "page_title": "Trang_Chính",
+      "hourly_views": 5410,
+      "baseline_mean": 1577.107142857143,
+      "z_score": 3.3613744939038623,
+      "growth_ratio": 3.4287912734514676,
+      "attention_type": "recurring",
+      "burst_duration_hours": 1,
+      "episode_count": 6
+    },
+    {
+      "event_hour": "2026-11-25 02:00:00",
+      "page_title": "Trang_Chính",
+      "hourly_views": 5396,
+      "baseline_mean": 1490.0535714285713,
+      "z_score": 3.436708289046749,
+      "growth_ratio": 3.6195882585420187,
+      "attention_type": "recurring",
+      "burst_duration_hours": 1,
+      "episode_count": 4
+    },
+    {
+      "event_hour": "2026-11-25 04:00:00",
+      "page_title": "Trang_Chính",
+      "hourly_views": 5204,
+      "baseline_mean": 1501.6369047619048,
+      "z_score": 3.1527186957429607,
+      "growth_ratio": 3.463910664981798,
+      "attention_type": "recurring",
+      "burst_duration_hours": 3,
+      "episode_count": 4
+    }
+  ]
+}

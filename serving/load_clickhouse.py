@@ -22,29 +22,25 @@ from pyiceberg.table import StaticTable
 
 try:
     from serving.migrations import (
-        CURRENT_SCHEMA_VERSION,
         GENERATION_TABLE_SHORTS,
         STREAM_GENERATION_TABLE_SHORTS,
-        IncompatibleSchemaError,
         ensure_and_migrate_clickhouse_schema,
         ensure_stream_serving_schema,
         get_stream_create_sql,
         resolve_active_generation,
         resolve_active_stream_generation,
-        rollback_clickhouse_migration,
+        validate_identifier,
     )
 except ImportError:
     from migrations import (  # type: ignore[no-redef]
-        CURRENT_SCHEMA_VERSION,
         GENERATION_TABLE_SHORTS,
         STREAM_GENERATION_TABLE_SHORTS,
-        IncompatibleSchemaError,
         ensure_and_migrate_clickhouse_schema,
         ensure_stream_serving_schema,
         get_stream_create_sql,
         resolve_active_generation,
         resolve_active_stream_generation,
-        rollback_clickhouse_migration,
+        validate_identifier,
     )
 
 try:
@@ -56,6 +52,7 @@ try:
         validate_publication_manifest,
         validate_stream_manifest,
     )
+    from processing.common.s3a import resolve_s3_endpoint
 except ImportError:
     REQUIRED_GOLD_TABLES = (
         "pageviews_daily",
@@ -67,6 +64,13 @@ except ImportError:
         "hourly_traffic_summary",
         "pageviews_hourly_top",
     )
+
+    def resolve_s3_endpoint() -> str | None:  # type: ignore[misc]
+        for var in ("S3_ENDPOINT", "AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL"):
+            val = os.environ.get(var, "").strip()
+            if val:
+                return val
+        return None
 
     class ManifestValidationError(ValueError):
         """Raised when a Gold publication manifest violates the strict publication contract."""
@@ -166,6 +170,13 @@ except ImportError:
                 raise ManifestValidationError("Invalid v2 expected_hours.")
             if not isinstance(ah, int) or isinstance(ah, bool) or ah < 0 or ah > eh:
                 raise ManifestValidationError("Invalid v2 available_hours.")
+            if cov == "complete" and (
+                eh != (m_end - m_start).days * 24 + 24
+                or ah != eh
+                or manifest.get("missing_hours")
+                or manifest.get("unpublished_hours")
+            ):
+                raise ManifestValidationError("Final coverage must include every hour of the date range.")
         return manifest
 
     def validate_stream_manifest(
@@ -282,6 +293,12 @@ def get_iceberg_s3_properties_with_expiry(
     }
     if frozen.token:
         props["s3.session-token"] = frozen.token
+    s3_endpoint = resolve_s3_endpoint()
+    if s3_endpoint:
+        props["s3.endpoint"] = s3_endpoint
+        props["s3.path-style-access"] = (
+            os.environ.get("S3_PATH_STYLE_ACCESS", "true").strip() or "true"
+        )
     expiry = _coerce_expiry_utc(getattr(creds, "_expiry_time", None))
     return props, expiry, creds
 
@@ -720,6 +737,7 @@ def sync_table(
     ice_namespace: str = "gold",
 ) -> int:
     """Stream one Iceberg Gold/Stream table day-by-day into ClickHouse with credential refresh."""
+    database = validate_identifier(database)
     manager = cred_manager or CredentialRefreshManager(region=region)
     total_rows = 0
     table: StaticTable | None = None
@@ -1338,14 +1356,10 @@ def publish_stream_generation_atomically(
     ice_namespace: str = "streaming",
 ) -> dict[str, Any]:
     """Publish an isolated stream generation inside ClickHouse (no-op if snapshots unchanged)."""
+    database = validate_identifier(database)
     validate_stream_manifest(manifest)
     ensure_stream_serving_schema(ch_client, database=database)
 
-    pinned_snapshots = {
-        tbl: int(manifest["tables"][tbl]["snapshot_id"])
-        for tbl in STREAM_GENERATION_TABLE_SHORTS
-        if tbl in manifest.get("tables", {})
-    }
     # Map ClickHouse short names to Stream Manifest table keys
     spec_pairs = (
         ("hourly_traffic_summary", "stream_hourly_traffic_summary", "total_views"),
@@ -1396,13 +1410,17 @@ def publish_stream_generation_atomically(
         if window_dates:
             start_d, end_d = window_dates[0], window_dates[-1]
             for ice_name, ch_short, views_col in spec_pairs:
+                raw_table = str(manifest["tables"][ice_name].get("table") or ice_name).strip()
+                tparts = [p for p in raw_table.split(".") if p]
+                resolved_ns = tparts[-2] if len(tparts) >= 2 else ice_namespace
+                resolved_tbl = tparts[-1] if tparts else ice_name
                 snap_id = pinned_snapshots[ice_name]
                 counts[ice_name] = sync_table(
                     s3_client=s3_client,
                     ch_client=ch_client,
                     bucket=bucket,
                     region=region,
-                    iceberg_table_name=ice_name,
+                    iceberg_table_name=resolved_tbl,
                     ch_table_short=f"{table_prefix}{ch_short}",
                     start_date=start_d,
                     end_date=end_d,
@@ -1413,7 +1431,7 @@ def publish_stream_generation_atomically(
                     views_column=views_col,
                     batch_rows=batch_rows,
                     cred_manager=cred_manager,
-                    ice_namespace=ice_namespace,
+                    ice_namespace=resolved_ns,
                 )
         else:
             for ice_name, _, _ in spec_pairs:
@@ -1620,7 +1638,7 @@ def main(argv: list[str] | None = None) -> int:
         logger.error("--gc-grace-seconds must be >= 0")
         return 2
 
-    s3_client = boto3.client("s3", region_name=args.region)
+    s3_client = boto3.client("s3", region_name=args.region, endpoint_url=resolve_s3_endpoint())
 
     manifest = None
     resolved_manifest_uri = args.manifest_uri

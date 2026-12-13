@@ -83,3 +83,20 @@ def test_benchmark_raw_queries_enforce_silver_semantics_and_equivalence():
     bm.verify_q3_equivalence(q3_en, [("1-9", 1), ("10-99", 1), ("100-999", 1), ("1000+", 1)])
     with pytest.raises(AssertionError, match="Q3 semantic mismatch"):
         bm.verify_q3_equivalence(q3_en, [("1-9", 2), ("10-99", 1), ("100-999", 1), ("1000+", 1)])
+
+
+def test_daily_benchmark_requires_exact_hourly_inputs():
+    from datetime import date
+    from unittest.mock import Mock
+
+    bm = _import_benchmark()
+    s3 = Mock()
+    keys = [
+        {"Key": f"raw/pageviews/year=2026/month=11/day=01/hour={h:02}/pageviews-20261101-{h:02}0000.gz"}
+        for h in range(24)
+    ]
+    s3.get_paginator.return_value.paginate.return_value = [{"Contents": keys}]
+    assert len(bm.list_raw_keys_for_date(s3, "test", date(2026, 11, 1))) == 24
+    keys[0] = {"Key": "raw/pageviews/year=2026/month=11/day=01/hour=01/duplicate.gz"}
+    with pytest.raises(ValueError, match="24 hourly"):
+        bm.list_raw_keys_for_date(s3, "test", date(2026, 11, 1))

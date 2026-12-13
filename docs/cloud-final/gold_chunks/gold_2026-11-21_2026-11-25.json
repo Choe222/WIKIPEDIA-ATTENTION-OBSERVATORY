@@ -1,0 +1,43 @@
+{
+  "available_hours": 120,
+  "catalog_type": "hadoop",
+  "coverage_status": "complete",
+  "cutoff_hour": "2026-11-25T23:00:00Z",
+  "end_date": "2026-11-25",
+  "expected_hours": 120,
+  "expected_through_cutoff_hours": 120,
+  "missing_hours": [],
+  "publication_status": "final",
+  "published_at": "2026-12-13T05:46:22Z",
+  "run_id": "gold-20261213T053020Z-3b750d",
+  "schema_version": 2,
+  "start_date": "2026-11-21",
+  "status": "COMMITTED",
+  "tables": {
+    "attention_bursts": {
+      "row_count": 76277,
+      "snapshot_id": 7014558662932981358,
+      "table": "lakehouse.gold.attention_bursts"
+    },
+    "hourly_traffic_summary": {
+      "row_count": 240,
+      "snapshot_id": 7597022827833874068,
+      "table": "lakehouse.gold.hourly_traffic_summary",
+      "total_views": 878504491
+    },
+    "pageviews_daily": {
+      "row_count": 34033889,
+      "snapshot_id": 6906275906611195697,
+      "table": "lakehouse.gold.pageviews_daily",
+      "total_views": 878504491
+    },
+    "pageviews_hourly_top": {
+      "row_count": 12000,
+      "snapshot_id": 3057507151438996296,
+      "table": "lakehouse.gold.pageviews_hourly_top"
+    }
+  },
+  "unpublished_hours": [],
+  "warehouse_root": "s3a://example-bucket/iceberg-warehouse-k3s-v2",
+  "zero_view_hours": []
+}

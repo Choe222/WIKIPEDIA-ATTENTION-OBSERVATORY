@@ -1,0 +1,72 @@
+STREAM METRICS batch=0 input_rows=1801 input_rps=0.0 processed_rps=61.1 duration_ms=29491 watermark=1970-01-01T00:00:00.000Z state_rows=1801 dropped_late=0
+STREAM OFFSETS batch=0 end={"accept":{"1":893,"0":908}} latest={"accept":{"1":893,"0":908}}
+STREAM METRICS batch=1 input_rows=0 input_rps=0.0 processed_rps=0.0 duration_ms=636 watermark=2026-10-31T22:00:00.000Z state_rows=1801 dropped_late=0
+STREAM OFFSETS batch=1 end={"accept":{"1":893,"0":908}} latest={"accept":{"1":893,"0":908}}
+STREAM METRICS batch=2 input_rows=203 input_rps=14.5 processed_rps=17.9 duration_ms=11360 watermark=2026-10-31T22:00:00.000Z state_rows=2004 dropped_late=0
+STREAM OFFSETS batch=2 end={"accept":{"1":1000,"0":1004}} latest={"accept":{"1":1000,"0":1004}}
+STREAM METRICS batch=3 input_rows=300 input_rps=20.0 processed_rps=32.3 duration_ms=9284 watermark=2026-10-31T23:00:00.000Z state_rows=2304 dropped_late=0
+STREAM OFFSETS batch=3 end={"accept":{"1":1154,"0":1150}} latest={"accept":{"1":1154,"0":1150}}
+STREAM METRICS batch=4 input_rows=300 input_rps=20.0 processed_rps=30.9 duration_ms=9714 watermark=2026-10-31T23:00:00.000Z state_rows=2604 dropped_late=0
+STREAM OFFSETS batch=4 end={"accept":{"1":1308,"0":1296}} latest={"accept":{"1":1308,"0":1296}}
+STREAM METRICS batch=5 input_rows=300 input_rps=20.0 processed_rps=34.8 duration_ms=8622 watermark=2026-10-31T23:00:00.000Z state_rows=2904 dropped_late=0
+STREAM OFFSETS batch=5 end={"accept":{"1":1451,"0":1453}} latest={"accept":{"1":1451,"0":1453}}
+STREAM METRICS batch=6 input_rows=300 input_rps=20.0 processed_rps=36.3 duration_ms=8270 watermark=2026-10-31T23:00:00.000Z state_rows=3204 dropped_late=0
+STREAM OFFSETS batch=6 end={"accept":{"1":1618,"0":1586}} latest={"accept":{"1":1618,"0":1586}}
+STREAM METRICS batch=7 input_rows=300 input_rps=20.0 processed_rps=45.5 duration_ms=6590 watermark=2026-10-31T23:00:00.000Z state_rows=3504 dropped_late=0
+STREAM OFFSETS batch=7 end={"accept":{"1":1764,"0":1740}} latest={"accept":{"1":1764,"0":1740}}
+STREAM METRICS batch=8 input_rows=300 input_rps=20.0 processed_rps=33.9 duration_ms=8857 watermark=2026-10-31T23:00:00.000Z state_rows=3804 dropped_late=0
+STREAM OFFSETS batch=8 end={"accept":{"1":1912,"0":1892}} latest={"accept":{"1":1912,"0":1892}}
+STREAM METRICS batch=9 input_rows=299 input_rps=19.9 processed_rps=50.7 duration_ms=5897 watermark=2026-10-31T23:00:00.000Z state_rows=4103 dropped_late=0
+STREAM OFFSETS batch=9 end={"accept":{"1":2065,"0":2038}} latest={"accept":{"1":2065,"0":2038}}
+STREAM METRICS batch=10 input_rows=301 input_rps=20.1 processed_rps=52.9 duration_ms=5693 watermark=2026-10-31T23:00:00.000Z state_rows=4404 dropped_late=0
+STREAM OFFSETS batch=10 end={"accept":{"1":2215,"0":2189}} latest={"accept":{"1":2215,"0":2189}}
+STREAM METRICS batch=11 input_rows=300 input_rps=20.0 processed_rps=50.9 duration_ms=5898 watermark=2026-10-31T23:00:00.000Z state_rows=4704 dropped_late=0
+STREAM OFFSETS batch=11 end={"accept":{"1":2375,"0":2329}} latest={"accept":{"1":2375,"0":2329}}
+STREAM METRICS batch=12 input_rows=300 input_rps=20.0 processed_rps=52.8 duration_ms=5680 watermark=2026-10-31T23:00:00.000Z state_rows=5004 dropped_late=0
+STREAM OFFSETS batch=12 end={"accept":{"1":2526,"0":2478}} latest={"accept":{"1":2526,"0":2478}}
+STREAM METRICS batch=13 input_rows=300 input_rps=20.0 processed_rps=54.6 duration_ms=5497 watermark=2026-10-31T23:00:00.000Z state_rows=5304 dropped_late=0
+STREAM OFFSETS batch=13 end={"accept":{"1":2666,"0":2638}} latest={"accept":{"1":2666,"0":2638}}
+STREAM METRICS batch=14 input_rows=300 input_rps=20.0 processed_rps=53.9 duration_ms=5571 watermark=2026-10-31T23:00:00.000Z state_rows=5604 dropped_late=0
+STREAM OFFSETS batch=14 end={"accept":{"1":2827,"0":2777}} latest={"accept":{"1":2827,"0":2777}}
+STREAM METRICS batch=15 input_rows=156 input_rps=10.4 processed_rps=18.4 duration_ms=8464 watermark=2026-10-31T23:00:00.000Z state_rows=5760 dropped_late=0
+STREAM OFFSETS batch=15 end={"accept":{"1":2902,"0":2858}} latest={"accept":{"1":2902,"0":2858}}
+STREAM METRICS batch=16 input_rows=4273 input_rps=284.9 processed_rps=593.1 duration_ms=7205 watermark=2026-10-31T23:00:00.000Z state_rows=10033 dropped_late=0
+STREAM OFFSETS batch=16 end={"accept":{"1":5007,"0":5026}} latest={"accept":{"1":5007,"0":5026}}
+STREAM METRICS batch=17 input_rows=4999 input_rps=333.2 processed_rps=817.5 duration_ms=6115 watermark=2026-11-01T00:00:00.000Z state_rows=15032 dropped_late=0
+STREAM OFFSETS batch=17 end={"accept":{"1":7540,"0":7492}} latest={"accept":{"1":9564,"0":9464}}
+STREAM METRICS batch=18 input_rows=4999 input_rps=333.3 processed_rps=755.3 duration_ms=6619 watermark=2026-11-01T00:00:00.000Z state_rows=20031 dropped_late=0
+STREAM OFFSETS batch=18 end={"accept":{"1":10071,"0":9960}} latest={"accept":{"1":14123,"0":13909}}
+STREAM METRICS batch=19 input_rows=4999 input_rps=333.3 processed_rps=691.1 duration_ms=7233 watermark=2026-11-01T00:00:00.000Z state_rows=25030 dropped_late=0
+STREAM OFFSETS batch=19 end={"accept":{"1":12577,"0":12453}} latest={"accept":{"1":18594,"0":18441}}
+STREAM METRICS batch=20 input_rows=4999 input_rps=333.3 processed_rps=485.2 duration_ms=10302 watermark=2026-11-01T00:00:00.000Z state_rows=30029 dropped_late=0
+STREAM OFFSETS batch=20 end={"accept":{"1":15075,"0":14954}} latest={"accept":{"1":23071,"0":22960}}
+STREAM METRICS batch=21 input_rows=4999 input_rps=333.3 processed_rps=704.4 duration_ms=7097 watermark=2026-11-01T00:00:00.000Z state_rows=35028 dropped_late=0
+STREAM OFFSETS batch=21 end={"accept":{"1":17571,"0":17457}} latest={"accept":{"1":27559,"0":27475}}
+STREAM METRICS batch=22 input_rows=4999 input_rps=333.3 processed_rps=718.0 duration_ms=6962 watermark=2026-11-01T00:00:00.000Z state_rows=40027 dropped_late=0
+STREAM OFFSETS batch=22 end={"accept":{"1":20074,"0":19953}} latest={"accept":{"1":32091,"0":31941}}
+STREAM METRICS batch=23 input_rows=4999 input_rps=333.2 processed_rps=683.7 duration_ms=7312 watermark=2026-11-01T00:00:00.000Z state_rows=45026 dropped_late=0
+STREAM OFFSETS batch=23 end={"accept":{"1":22579,"0":22447}} latest={"accept":{"1":36615,"0":36421}}
+STREAM METRICS batch=24 input_rows=4999 input_rps=333.3 processed_rps=669.0 duration_ms=7472 watermark=2026-11-01T00:00:00.000Z state_rows=50025 dropped_late=0
+STREAM OFFSETS batch=24 end={"accept":{"1":25088,"0":24937}} latest={"accept":{"1":41151,"0":40883}}
+STREAM METRICS batch=25 input_rows=4999 input_rps=333.3 processed_rps=642.0 duration_ms=7787 watermark=2026-11-01T00:00:00.000Z state_rows=55024 dropped_late=0
+STREAM OFFSETS batch=25 end={"accept":{"1":27600,"0":27424}} latest={"accept":{"1":45692,"0":45340}}
+STREAM METRICS batch=26 input_rows=4999 input_rps=333.3 processed_rps=599.7 duration_ms=8336 watermark=2026-11-01T00:00:00.000Z state_rows=60023 dropped_late=0
+STREAM OFFSETS batch=26 end={"accept":{"1":30100,"0":29923}} latest={"accept":{"1":50106,"0":49926}}
+STREAM METRICS batch=27 input_rows=4999 input_rps=333.3 processed_rps=627.2 duration_ms=7970 watermark=2026-11-01T00:00:00.000Z state_rows=65022 dropped_late=0
+STREAM OFFSETS batch=27 end={"accept":{"1":32600,"0":32422}} latest={"accept":{"1":51495,"0":51303}}
+STREAM METRICS batch=28 input_rows=4999 input_rps=333.3 processed_rps=579.6 duration_ms=8625 watermark=2026-11-01T00:00:00.000Z state_rows=70021 dropped_late=0
+STREAM OFFSETS batch=28 end={"accept":{"1":35100,"0":34921}} latest={"accept":{"1":51495,"0":51303}}
+STREAM METRICS batch=29 input_rows=4999 input_rps=333.3 processed_rps=594.4 duration_ms=8410 watermark=2026-11-01T00:00:00.000Z state_rows=75020 dropped_late=0
+STREAM OFFSETS batch=29 end={"accept":{"1":37600,"0":37420}} latest={"accept":{"1":51495,"0":51303}}
+STREAM METRICS batch=30 input_rows=4999 input_rps=333.3 processed_rps=602.9 duration_ms=8291 watermark=2026-11-01T00:00:00.000Z state_rows=80019 dropped_late=0
+STREAM OFFSETS batch=30 end={"accept":{"1":40101,"0":39918}} latest={"accept":{"1":51495,"0":51303}}
+STREAM METRICS batch=31 input_rows=4999 input_rps=333.3 processed_rps=597.3 duration_ms=8370 watermark=2026-11-01T00:00:00.000Z state_rows=85018 dropped_late=0
+STREAM OFFSETS batch=31 end={"accept":{"1":42601,"0":42417}} latest={"accept":{"1":51495,"0":51303}}
+STREAM METRICS batch=32 input_rows=4999 input_rps=333.3 processed_rps=579.6 duration_ms=8625 watermark=2026-11-01T00:00:00.000Z state_rows=90017 dropped_late=0
+STREAM OFFSETS batch=32 end={"accept":{"1":45102,"0":44915}} latest={"accept":{"1":51495,"0":51303}}
+STREAM METRICS batch=33 input_rows=4999 input_rps=333.3 processed_rps=544.6 duration_ms=9179 watermark=2026-11-01T00:00:00.000Z state_rows=95016 dropped_late=0
+STREAM OFFSETS batch=33 end={"accept":{"1":47602,"0":47414}} latest={"accept":{"1":51495,"0":51303}}
+STREAM METRICS batch=34 input_rows=4999 input_rps=333.3 processed_rps=494.2 duration_ms=10115 watermark=2026-11-01T00:00:00.000Z state_rows=100015 dropped_late=0
+STREAM OFFSETS batch=34 end={"accept":{"1":50103,"0":49912}} latest={"accept":{"1":51495,"0":51303}}
+STREAM METRICS batch=35 input_rows=2783 input_rps=185.5 processed_rps=205.6 duration_ms=13535 watermark=2026-11-01T00:00:00.000Z state_rows=102798 dropped_late=0
+STREAM OFFSETS batch=35 end={"accept":{"1":51495,"0":51303}} latest={"accept":{"1":51495,"0":51303}}

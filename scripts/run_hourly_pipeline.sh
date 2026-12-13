@@ -86,7 +86,7 @@ print(json.dumps(payload))
 if [[ "${EXECUTION_BACKEND}" == "emr_serverless" || "${EXECUTION_BACKEND}" == "emr-serverless" ]]; then
     if [[ "${DRY_RUN}" != "true" ]]; then
         if [[ -z "${APP_ID}" || -z "${EXECUTION_ROLE_ARN}" ]]; then
-            echo "ERROR: EXECUTION_BACKEND=emr_serverless requires APP_ID and EXECUTION_ROLE_ARN when DRY_RUN=false (never falling back to local[16])" >&2
+            echo "ERROR: EXECUTION_BACKEND=emr_serverless requires APP_ID and EXECUTION_ROLE_ARN when DRY_RUN=false (never falling back to local)" >&2
             send_alert "config" "Missing APP_ID or EXECUTION_ROLE_ARN for emr_serverless"
             write_summary "FAILED" "config"
             exit 2

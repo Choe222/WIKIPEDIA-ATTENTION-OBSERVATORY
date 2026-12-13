@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import argparse
+import base64
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import gzip
 import hashlib
 import json
 import logging
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -80,12 +82,23 @@ def create_http_session() -> requests.Session:
     return session
 
 
+def _resolve_s3_endpoint() -> str | None:
+    for var in ("S3_ENDPOINT", "AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL"):
+        val = os.environ.get(var, "").strip()
+        if val:
+            return val
+    return None
+
+
 def get_thread_clients(region: str) -> tuple[requests.Session, Any]:
     """Return thread-local HTTP session and S3 client for safe concurrent ingestion."""
     if not hasattr(_thread_local, "http_session"):
         _thread_local.http_session = create_http_session()
     if not hasattr(_thread_local, "s3_client"):
-        _thread_local.s3_client = boto3.Session(region_name=region).client("s3")
+        endpoint_url = _resolve_s3_endpoint()
+        _thread_local.s3_client = boto3.Session(region_name=region).client(
+            "s3", endpoint_url=endpoint_url
+        )
     return _thread_local.http_session, _thread_local.s3_client
 
 
@@ -117,6 +130,7 @@ def ingest_hour(
     dry_run: bool = False,
     overwrite_on_domain_mismatch: bool = False,
     prefix: str = "raw/pageviews",
+    backfill_originals: bool = False,
 ) -> dict[str, Any]:
     """Stream, filter by target domains, re-compress, and upload one hourly dump to S3.
 
@@ -128,6 +142,9 @@ def ingest_hour(
     utc_hour = ts.strftime("%Y-%m-%dT%H:00:00Z")
     requested_domains = canonical_domains_str(target_domains)
 
+    original_key = build_s3_key(ts, prefix="raw/originals")
+    if key == original_key:
+        raise ValueError("Selected data must use a separate prefix")
     existing_meta = inspect_existing_object(s3_client, bucket, key)
     if existing_meta is not None:
         existing_domains = ",".join(
@@ -164,25 +181,38 @@ def ingest_hour(
                 requested_domains,
             )
         else:
-            if not existing_domains:
-                logger.warning(
-                    "SKIP legacy object without domains metadata: s3://%s/%s", bucket, key
-                )
-            else:
-                logger.info("SKIP already exists (domains=%s): s3://%s/%s", existing_domains, bucket, key)
-            return {
-                "utc_hour": utc_hour,
-                "source_url": url,
-                "s3_key": key,
-                "status": "skipped",
-                "requested_domains": requested_domains,
-                "existing_domains": existing_domains or None,
-                "total_rows": int(existing_meta.get("total_rows", 0)),
-                "kept_rows": int(existing_meta.get("kept_rows", 0)),
-                "raw_bytes": int(existing_meta.get("raw_bytes", 0)),
-                "compressed_bytes": int(existing_meta.get("compressed_bytes", 0)),
-                "sha256": existing_meta.get("sha256"),
-            }
+            needs_original_backfill = backfill_originals and (
+                not existing_meta.get("original_sha256")
+                or inspect_existing_object(s3_client, bucket, original_key) is None
+            )
+            if not needs_original_backfill:
+                if not existing_domains:
+                    logger.warning(
+                        "SKIP legacy object without domains metadata: s3://%s/%s", bucket, key
+                    )
+                else:
+                    logger.info("SKIP already exists (domains=%s): s3://%s/%s", existing_domains, bucket, key)
+                return {
+                    "utc_hour": utc_hour,
+                    "source_url": url,
+                    "s3_key": key,
+                    "status": "skipped",
+                    "requested_domains": requested_domains,
+                    "existing_domains": existing_domains or None,
+                    "total_rows": int(existing_meta.get("total_rows", 0)),
+                    "kept_rows": int(existing_meta.get("kept_rows", 0)),
+                    "raw_bytes": int(existing_meta.get("raw_bytes", 0)),
+                    "compressed_bytes": int(existing_meta.get("compressed_bytes", 0)),
+                    "sha256": existing_meta.get("sha256"),
+                    "original_key": existing_meta.get("original_key"),
+                    "original_sha256": existing_meta.get("original_sha256"),
+                    "original_bytes": int(existing_meta.get("original_bytes", 0)),
+                }
+            logger.info(
+                "BACKFILL ORIGINAL for existing selected object: s3://%s/%s",
+                bucket,
+                original_key,
+            )
 
     if dry_run:
         logger.info("DRY-RUN would ingest %s -> s3://%s/%s", url, bucket, key)
@@ -227,10 +257,21 @@ def ingest_hour(
         response.raise_for_status()
         response.raw.decode_content = False
 
-        with tempfile.SpooledTemporaryFile(max_size=SPOOL_MAX_BYTES) as buffer:
+        with (
+            tempfile.TemporaryFile() as original,
+            tempfile.SpooledTemporaryFile(max_size=SPOOL_MAX_BYTES) as buffer,
+        ):
+            source_hash = hashlib.sha256()
+            while chunk := response.raw.read(1024 * 1024):
+                source_hash.update(chunk)
+                original.write(chunk)
+            original_bytes = original.tell()
+            if not original_bytes:
+                raise ValueError(f"Empty dump for {utc_hour}")
+            original.seek(0)
             with (
-                gzip.GzipFile(fileobj=response.raw, mode="rb") as gz_in,
-                gzip.GzipFile(fileobj=buffer, mode="wb", compresslevel=6) as gz_out,
+                gzip.GzipFile(fileobj=original, mode="rb") as gz_in,
+                gzip.GzipFile(fileobj=buffer, mode="wb", compresslevel=6, mtime=0) as gz_out,
             ):
                 for line in gz_in:
                     total_rows += 1
@@ -250,24 +291,41 @@ def ingest_hour(
                 hasher.update(chunk)
             sha256_hex = hasher.hexdigest()
 
+            original.seek(0)
+            source_meta = {
+                "source_url": url,
+                "utc_hour": utc_hour,
+                "original_key": original_key,
+                "original_sha256": source_hash.hexdigest(),
+                "original_bytes": str(original_bytes),
+            }
+            try:
+                s3_client.put_object(
+                    Bucket=bucket, Key=original_key, Body=original,
+                    ContentType="application/gzip", Metadata=source_meta,
+                    ChecksumSHA256=base64.b64encode(source_hash.digest()).decode("ascii"),
+                    IfNoneMatch="*",
+                )
+            except ClientError as exc:
+                if exc.response["Error"]["Code"] != "PreconditionFailed":
+                    raise
+                prior = inspect_existing_object(s3_client, bucket, original_key)
+                if not prior or prior.get("original_sha256") != source_hash.hexdigest():
+                    raise ValueError(f"Original dump conflict for {utc_hour}") from exc
+
             buffer.seek(0)
-            s3_client.upload_fileobj(
-                Fileobj=buffer,
-                Bucket=bucket,
-                Key=key,
-                ExtraArgs={
-                    "ContentType": "application/gzip",
-                    "Metadata": {
-                        "source_url": url,
-                        "utc_hour": utc_hour,
-                        "domains": requested_domains,
-                        "total_rows": str(total_rows),
-                        "kept_rows": str(kept_rows),
-                        "raw_bytes": str(raw_bytes),
-                        "compressed_bytes": str(compressed_bytes),
-                        "sha256": sha256_hex,
-                    },
+            s3_client.put_object(
+                Bucket=bucket, Key=key, Body=buffer, ContentType="application/gzip",
+                Metadata={
+                    **source_meta,
+                    "domains": requested_domains,
+                    "total_rows": str(total_rows),
+                    "kept_rows": str(kept_rows),
+                    "raw_bytes": str(raw_bytes),
+                    "compressed_bytes": str(compressed_bytes),
+                    "sha256": sha256_hex,
                 },
+                **({"IfNoneMatch": "*"} if existing_meta is None else {}),
             )
 
     elapsed = time.monotonic() - started_at
@@ -293,6 +351,9 @@ def ingest_hour(
         "raw_bytes": raw_bytes,
         "compressed_bytes": compressed_bytes,
         "sha256": sha256_hex,
+        "original_key": original_key,
+        "original_sha256": source_hash.hexdigest(),
+        "original_bytes": original_bytes,
     }
 
 
@@ -361,6 +422,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Re-ingest raw objects whose existing S3 domains metadata differs from --domains",
     )
     parser.add_argument(
+        "--backfill-originals",
+        action="store_true",
+        help="Backfill immutable raw/originals/ archives and link metadata for existing selected raw objects",
+    )
+    parser.add_argument(
         "--allow-missing",
         action="store_true",
         help="Return exit code 0 even if upstream 404 hours are missing (marks coverage as partial)",
@@ -413,6 +479,7 @@ def main(argv: list[str] | None = None) -> int:
                 target_domains=target_domains,
                 dry_run=args.dry_run,
                 overwrite_on_domain_mismatch=args.overwrite_on_domain_mismatch,
+                backfill_originals=args.backfill_originals,
             )
         except Exception as exc:
             logger.exception("FAILED ingesting %s: %s", ts.isoformat(), exc)
@@ -470,6 +537,8 @@ def main(argv: list[str] | None = None) -> int:
         "totals": {
             "total_rows": sum(int(h.get("total_rows", 0)) for h in hour_results),
             "kept_rows": sum(int(h.get("kept_rows", 0)) for h in hour_results),
+            "original_hours": sum(bool(h.get("original_sha256")) for h in hour_results),
+            "total_original_bytes": sum(h.get("original_bytes", 0) for h in hour_results),
             "total_raw_bytes": sum(int(h.get("raw_bytes", 0)) for h in hour_results),
             "total_compressed_bytes": sum(int(h.get("compressed_bytes", 0)) for h in hour_results),
         },

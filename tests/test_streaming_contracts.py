@@ -324,7 +324,11 @@ def test_t6_stream_pageviews_topology_avoids_chained_stateful_update_mode():
     main_fn = next(
         node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main"
     )
-    main_src = ast.get_source_segment(source, main_fn) or ""
+    assert "return run_stream(" in ast.get_source_segment(source, main_fn)
+    stream_fn = next(
+        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "run_stream"
+    )
+    main_src = ast.get_source_segment(source, stream_fn) or ""
     assert 'outputMode("update")' not in main_src
     assert 'outputMode("append")' in main_src
     assert "dropDuplicatesWithinWatermark" in main_src

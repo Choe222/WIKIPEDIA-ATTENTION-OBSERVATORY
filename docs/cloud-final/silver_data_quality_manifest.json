@@ -1,0 +1,9 @@
+{
+  "chunks": 5,
+  "existing_hours": 888,
+  "missing_hours": 0,
+  "total_raw_rows": 1747147891,
+  "corrupt_rows": 0,
+  "written_rows": 1682280071,
+  "corrupt_ratio": 0.0
+}

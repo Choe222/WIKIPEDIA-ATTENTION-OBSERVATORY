@@ -116,6 +116,9 @@ def test_k3s_experiment_runner_syntax_and_dry_run(tmp_path):
     script = REPO_ROOT / "scripts/run_k3s_cluster_experiments.sh"
     assert subprocess.run(["bash", "-n", str(script)], check=False).returncode == 0
 
+    runner = script.read_text()
+    assert "--ignore-manifest" not in runner
+    assert "--require-manifest" in runner and "--manifest-uri" in runner
     out_dir = tmp_path / "k3s_dry"
     env = {
         **os.environ,
@@ -133,3 +136,33 @@ def test_k3s_experiment_runner_syntax_and_dry_run(tmp_path):
     assert plan["catalog_type"] == "hadoop"
     assert plan["cluster_plan"]["total_nodes"] == 4
     assert set(["D01-D09", "AR03", "E02", "E03", "E06", "O01-O02-O06", "E04", "E05", "E01", "Q04", "A04", "A06", "V01-V03"]) <= set(plan["experiments"])
+
+
+def test_s3_compatible_endpoint_portability_helpers(monkeypatch):
+    from processing.common.s3a import apply_s3a_configs
+
+    class _BuilderStub:
+        def __init__(self) -> None:
+            self.configs: dict[str, str] = {}
+
+        def config(self, key: str, val: str):
+            self.configs[key] = val
+            return self
+
+    monkeypatch.delenv("S3_ENDPOINT", raising=False)
+    monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
+    monkeypatch.delenv("AWS_ENDPOINT_URL_S3", raising=False)
+
+    b_aws = apply_s3a_configs(_BuilderStub(), "ap-southeast-2", fast_upload=True)
+    assert b_aws.configs["spark.hadoop.fs.s3a.endpoint"] == "s3.ap-southeast-2.amazonaws.com"
+    assert "spark.hadoop.fs.s3a.path.style.access" not in b_aws.configs
+
+    monkeypatch.setenv("S3_ENDPOINT", "https://sg-sin-1.linodeobjects.com")
+    b_linode = apply_s3a_configs(_BuilderStub(), "sg-sin-1", fast_upload=True)
+    assert b_linode.configs["spark.hadoop.fs.s3a.endpoint"] == "https://sg-sin-1.linodeobjects.com"
+    assert b_linode.configs["spark.hadoop.fs.s3a.path.style.access"] == "true"
+
+
+def test_cloud_final_acceptance_runner_syntax():
+    script = REPO_ROOT / "scripts/run_cloud_final_acceptance.sh"
+    assert subprocess.run(["bash", "-n", str(script)], check=False).returncode == 0

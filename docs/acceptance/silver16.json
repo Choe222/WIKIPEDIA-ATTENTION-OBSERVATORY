@@ -1,0 +1,12 @@
+{
+  "total_raw_rows": 8521585,
+  "corrupt_rows": 0,
+  "corrupt_ratio": 0.0,
+  "inputs": [
+    "file:///data/raw/pageviews/year=2026/month=11/day=01/hour=16/pageviews-20261101-160000.gz",
+    "file:///data/raw/pageviews/year=2026/month=11/day=01/hour=17/pageviews-20261101-170000.gz",
+    "file:///data/raw/pageviews/year=2026/month=11/day=01/hour=18/pageviews-20261101-180000.gz",
+    "file:///data/raw/pageviews/year=2026/month=11/day=01/hour=19/pageviews-20261101-190000.gz"
+  ],
+  "snapshot": 9153236921796366210
+}

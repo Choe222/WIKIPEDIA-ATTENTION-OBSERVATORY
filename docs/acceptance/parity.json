@@ -1,0 +1,72 @@
+{
+  "snapshot": {
+    "snapshot_id": 8589715253057027377,
+    "table": "lakehouse.streaming.pageviews_hourly"
+  },
+  "quality": {
+    "total_raw_rows": 106155,
+    "corrupt_rows": 0,
+    "corrupt_ratio": 0.0
+  },
+  "hours": [
+    {
+      "event_hour": "2026-11-01 00:00:00",
+      "keys": 1800,
+      "batch_views": 8704,
+      "stream_views": 8704,
+      "extra": 0,
+      "missing": 0,
+      "duplicate_keys": 0,
+      "mismatch": 0
+    },
+    {
+      "event_hour": "2026-11-01 01:00:00",
+      "keys": 3958,
+      "batch_views": 22837,
+      "stream_views": 22837,
+      "extra": 0,
+      "missing": 0,
+      "duplicate_keys": 0,
+      "mismatch": 0
+    },
+    {
+      "event_hour": "2026-11-01 02:00:00",
+      "keys": 97037,
+      "batch_views": 509429,
+      "stream_views": 509429,
+      "extra": 0,
+      "missing": 0,
+      "duplicate_keys": 0,
+      "mismatch": 0
+    }
+  ],
+  "source_versions": {
+    "2026-11-01T00:00:00Z": {
+      "coverage_scope": "full",
+      "expected_record_count": 1800,
+      "is_authoritative": true,
+      "observed_record_count": 1800,
+      "source_revision": 1,
+      "source_version": "sha256:9daa4a2db838",
+      "status": "COMPLETE"
+    },
+    "2026-11-01T01:00:00Z": {
+      "coverage_scope": "subset",
+      "expected_record_count": 3958,
+      "is_authoritative": true,
+      "observed_record_count": 3958,
+      "source_revision": 1,
+      "source_version": "sha256:4246d0935a10",
+      "status": "COMPLETE"
+    },
+    "2026-11-01T02:00:00Z": {
+      "coverage_scope": "subset",
+      "expected_record_count": 97037,
+      "is_authoritative": true,
+      "observed_record_count": 97037,
+      "source_revision": 1,
+      "source_version": "sha256:07989cde27da",
+      "status": "COMPLETE"
+    }
+  }
+}

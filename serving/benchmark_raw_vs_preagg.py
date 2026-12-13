@@ -17,15 +17,16 @@ import boto3
 import clickhouse_connect
 
 try:
-    from serving.migrations import resolve_active_generation, validate_table_prefix
+    from serving.migrations import resolve_active_generation, validate_identifier, validate_table_prefix
 except ImportError:
-    from migrations import resolve_active_generation, validate_table_prefix  # type: ignore[no-redef]
+    from migrations import resolve_active_generation, validate_identifier, validate_table_prefix  # type: ignore[no-redef]
 
 try:
     from processing.common.normalization import (
         ALLOWED_DOMAINS,
         normalize_raw_pageview_line,
     )
+    from processing.common.s3a import resolve_s3_endpoint
 except ImportError:
     from pathlib import Path
 
@@ -34,6 +35,7 @@ except ImportError:
         ALLOWED_DOMAINS,
         normalize_raw_pageview_line,
     )
+    from processing.common.s3a import resolve_s3_endpoint
 
 logging.basicConfig(
     level=logging.INFO,
@@ -64,7 +66,13 @@ def list_raw_keys_for_date(s3_client, bucket: str, target_date: date) -> list[st
         for item in page.get("Contents", []):
             if item["Key"].endswith(".gz"):
                 keys.append(item["Key"])
-    return sorted(keys)
+    expected = [
+        f"{prefix}hour={hour:02}/pageviews-{target_date:%Y%m%d}-{hour:02}0000.gz"
+        for hour in range(24)
+    ]
+    if sorted(keys) != expected:
+        raise ValueError(f"Expected exactly 24 hourly gzip files for {target_date}, found {len(keys)}")
+    return expected
 
 
 def _iter_normalized_raw_lines(
@@ -204,6 +212,7 @@ def time_cold_and_warm_ms(fn, runs: int) -> tuple[float, float, Any]:
 
 def build_benchmark_queries(database: str, table_prefix: str = "") -> tuple[str, str, str]:
     """Build Q1/Q2/Q3 ClickHouse queries pinned to a committed generation prefix."""
+    database = validate_identifier(database)
     prefix = validate_table_prefix(table_prefix)
     daily_tbl = f"{database}.{prefix}gold_pageviews_daily"
     summary_tbl = f"{database}.{prefix}daily_traffic_summary"
@@ -355,10 +364,11 @@ def main(argv: list[str] | None = None) -> int:
     }
 
     if args.mode in ("all", "raw_vs_preagg"):
-        s3_client = boto3.client("s3", region_name=args.region)
-        keys = list_raw_keys_for_date(s3_client, args.bucket, args.target_date)
-        if not keys:
-            logger.error("No raw gzip objects found for %s", args.target_date)
+        s3_client = boto3.client("s3", region_name=args.region, endpoint_url=resolve_s3_endpoint())
+        try:
+            keys = list_raw_keys_for_date(s3_client, args.bucket, args.target_date)
+        except ValueError as exc:
+            logger.error("%s", exc)
             return 1
         logger.info("Benchmarking date=%s with %d raw hourly file(s), runs=%d", args.target_date, len(keys), args.runs)
 

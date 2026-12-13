@@ -1,0 +1,43 @@
+Deploy
+
+Data Source Mode
+
+Historical batch
+
+Streaming replay
+
+Historical burst examples
+
+Language Edition
+
+vi
+Wikipedia Attention Observatory
+
+Refresh Data
+
+Historical burst examples
+
+Saved batch observations from k3s-m7i-20261211T182903Z · gen-20261212T032127Z-3dd793
+
+These examples come from the original November pilot before the parser correction. They are separate from the active publication and replay totals.
+
+Observation (UTC)
+
+2026-11-12 05:00:00 · Lê_Quốc_Phong
+Lê Quốc Phong
+
+Hourly views
+
+6,094
+
+Prior mean (168h window)
+
+24.49
+
+Smoothed growth
+
+239.14×
+
+At this hour the burst was short lived. The episode had lasted 2 h so far. Observed episodes in the recurrence window: 1.
+
+Smoothed z-score 34.95. Detection requires 24 observed prior hours, at least 100 views, a z-score of 3 or higher and at least 2× growth. The metric cannot identify the cause of a spike.

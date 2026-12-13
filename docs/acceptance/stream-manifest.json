@@ -1,0 +1,67 @@
+{
+  "catalog_type": "hadoop",
+  "coverage": {
+    "complete_hours": 3,
+    "coverage_scope": "subset",
+    "expected_hours": 3,
+    "in_progress_hours": 0,
+    "missing_hours": 0,
+    "zero_view_hours": 0
+  },
+  "cutoff_hour": "2026-11-01T02:00:00Z",
+  "event_time_range": {
+    "end_hour": "2026-11-01T02:00:00Z",
+    "start_hour": "2026-11-01T00:00:00Z"
+  },
+  "publication_status": "provisional",
+  "published_at": "2026-12-12T09:52:00Z",
+  "run_id": "stream-accept-b35-20261212T095200Z",
+  "schema_version": 1,
+  "session_id": "accept",
+  "source_mode": "stream",
+  "source_versions": {
+    "2026-11-01T00:00:00Z": {
+      "coverage_scope": "full",
+      "expected_record_count": 1800,
+      "is_authoritative": true,
+      "observed_record_count": 1800,
+      "source_revision": 1,
+      "source_version": "sha256:9daa4a2db838",
+      "status": "COMPLETE"
+    },
+    "2026-11-01T01:00:00Z": {
+      "coverage_scope": "subset",
+      "expected_record_count": 3958,
+      "is_authoritative": true,
+      "observed_record_count": 3958,
+      "source_revision": 1,
+      "source_version": "sha256:4246d0935a10",
+      "status": "COMPLETE"
+    },
+    "2026-11-01T02:00:00Z": {
+      "coverage_scope": "subset",
+      "expected_record_count": 97037,
+      "is_authoritative": true,
+      "observed_record_count": 97037,
+      "source_revision": 1,
+      "source_version": "sha256:07989cde27da",
+      "status": "COMPLETE"
+    }
+  },
+  "status": "COMMITTED",
+  "tables": {
+    "hourly_traffic_summary": {
+      "snapshot_id": 7252503445833092588,
+      "table": "lakehouse.streaming.hourly_traffic_summary"
+    },
+    "pageviews_hourly": {
+      "snapshot_id": 8589715253057027377,
+      "table": "lakehouse.streaming.pageviews_hourly"
+    },
+    "pageviews_hourly_top": {
+      "snapshot_id": 6726454887479979940,
+      "table": "lakehouse.streaming.pageviews_hourly_top"
+    }
+  },
+  "warehouse_root": "file:///data/warehouse"
+}

@@ -24,6 +24,7 @@ try:
         compute_source_version,
         normalize_raw_pageview_line,
     )
+    from processing.common.s3a import resolve_s3_endpoint
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from processing.common.normalization import (
@@ -33,6 +34,7 @@ except ImportError:
         compute_source_version,
         normalize_raw_pageview_line,
     )
+    from processing.common.s3a import resolve_s3_endpoint
 
 CHUNK_SIZE_BYTES = 1024 * 1024
 MAX_SPOOL_BYTES = 32 * 1024 * 1024
@@ -464,7 +466,7 @@ def main(argv: list[str] | None = None) -> int:
 
     run_id = args.run_id or f"replay-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
     started_at = datetime.now(timezone.utc).isoformat()
-    s3_client = boto3.client("s3", region_name=args.region)
+    s3_client = boto3.client("s3", region_name=args.region, endpoint_url=resolve_s3_endpoint())
     producer = Producer(
         {
             "bootstrap.servers": args.bootstrap_servers,

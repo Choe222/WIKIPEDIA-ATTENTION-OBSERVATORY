@@ -100,9 +100,10 @@ resource "aws_instance" "k3s_server" {
       --node-ip="$PRIVATE_IP" \
       --node-label="wiki-obs/role=server" \
       --disable=traefik \
-      --write-kubeconfig-mode=644
+      --write-kubeconfig-mode=600
     mkdir -p /home/ubuntu/.kube
     cp /etc/rancher/k3s/k3s.yaml /home/ubuntu/.kube/config
+    chmod 600 /home/ubuntu/.kube/config
     chown -R ubuntu:ubuntu /home/ubuntu/.kube
   EOF
 

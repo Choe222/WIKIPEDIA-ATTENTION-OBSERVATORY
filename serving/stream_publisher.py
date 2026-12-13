@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import json
 import logging
 import os
@@ -16,11 +17,14 @@ import boto3
 import clickhouse_connect
 
 try:
+    from processing.common.s3a import resolve_s3_endpoint
     from serving.load_clickhouse import (
         load_stream_manifest,
         publish_stream_generation_atomically,
     )
 except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from processing.common.s3a import resolve_s3_endpoint  # type: ignore[no-redef]
     from load_clickhouse import (  # type: ignore[no-redef]
         load_stream_manifest,
         publish_stream_generation_atomically,
@@ -58,7 +62,7 @@ class StreamPublisherCoordinator:
         self._in_flight = False
         self._pending_manifest: dict[str, Any] | None = None
         self._last_snapshots: dict[str, int] | None = None
-        self.history: list[dict[str, Any]] = []
+        self.history: deque[dict[str, Any]] = deque(maxlen=200)
 
     def submit_or_coalesce(self, manifest: dict[str, Any]) -> dict[str, Any]:
         """Run one load at a time; coalesce newer pending manifests while a load is active."""
@@ -125,7 +129,9 @@ class StreamPublisherCoordinator:
         while True:
             if stop_event is not None and stop_event.is_set():
                 break
-            results.append(self.poll_once())
+            outcome = self.poll_once()
+            if max_iterations is not None:
+                results.append(outcome)
             iteration += 1
             if max_iterations is not None and iteration >= max_iterations:
                 break
@@ -157,7 +163,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    s3_client = boto3.client("s3", region_name=args.region)
+    endpoint_url = resolve_s3_endpoint()
+    s3_client = boto3.client("s3", region_name=args.region, endpoint_url=endpoint_url)
     ch_client = clickhouse_connect.get_client(
         host=args.ch_host,
         port=args.ch_port,
@@ -165,8 +172,7 @@ def main(argv: list[str] | None = None) -> int:
         password=args.ch_password,
         database=args.ch_db,
     )
-    scheme = "s3" if args.catalog_type == "glue" else "s3"
-    expected_root = f"{scheme}://{args.bucket}/{args.warehouse_prefix.strip('/')}"
+    expected_root = f"s3://{args.bucket}/{args.warehouse_prefix.strip('/')}"
 
     coord = StreamPublisherCoordinator(
         manifest_loader=lambda: load_stream_manifest(

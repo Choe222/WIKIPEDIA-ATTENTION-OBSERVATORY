@@ -182,6 +182,13 @@ def validate_publication_manifest(
                 f"Manifest v2 field 'available_hours' ({available_hours!r}) must be in [0, expected_hours={expected_hours}]."
             )
 
+        if coverage_status == "complete" and (
+            expected_hours != (m_end - m_start).days * 24 + 24
+            or available_hours != expected_hours
+            or manifest.get("missing_hours")
+            or manifest.get("unpublished_hours")
+        ):
+            raise ManifestValidationError("Final coverage must include every hour of the date range.")
     return manifest
 
 

@@ -674,5 +674,16 @@ def test_live_q04_query_suite_and_e01_same_engine_with_storage_stats(ch_test_db)
         conc_df = dash.load_long_tail_concentration("g1", "", "en", "2026-11-16")
         assert int(conc_df.iloc[0]["total_pages"]) == 2
         assert int(conc_df.iloc[0]["total_views"]) == 1020
+
+        client.command(
+            f"INSERT INTO {q_db}.gold_pageviews_daily "
+            f"SELECT * REPLACE(event_date + 1 AS event_date, 'Next_Page' AS page_title) "
+            f"FROM {q_db}.gold_pageviews_daily WHERE language = 'en' AND daily_rank = 1"
+        )
+        top_daily = suite.load_query_templates()["q01_top_pages_daily"].format(database=q_db, table_prefix="")
+        first_per_day = client.query(top_daily, parameters={
+            "start_date": "2026-11-16", "end_date": "2026-11-17", "language": "en", "top_k": 1,
+        }).result_rows
+        assert [row[2] for row in first_per_day] == ["Main_Page", "Next_Page"]
     finally:
         client.command(f"DROP DATABASE IF EXISTS {q_db}")

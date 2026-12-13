@@ -1,0 +1,4 @@
+=== Local Test Gate Summary ===
+  host_unit_and_contracts      PASS  passed=92 failed=0 errors=0 skipped=0 rc=0
+  spark_iceberg_integration    PASS  passed=17 failed=0 errors=0 skipped=0 rc=0
+  clickhouse_live_integration  PASS  passed=6 failed=0 errors=0 skipped=0 rc=0

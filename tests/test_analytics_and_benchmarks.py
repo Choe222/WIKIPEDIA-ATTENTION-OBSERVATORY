@@ -87,6 +87,7 @@ def test_burst_sensitivity_grid_covers_all_classes_and_cli_demo(tmp_path):
     assert rc == 0
     rows = json.loads(out_json.read_text(encoding="utf-8"))["rows"]
     assert len(rows) == 27
+    assert {r["lookback_hours"] for r in rows} == {168}
     assert out_csv.exists()
     with out_csv.open(encoding="utf-8") as fh:
         csv_rows = list(csv.DictReader(fh))
@@ -110,6 +111,7 @@ def test_query_suite_templates_and_runner_metrics(tmp_path):
         def query(self, sql: str, parameters=None):
             assert "wiki_obs.pub_g_1_" in sql
             return types.SimpleNamespace(
+                column_names=["page", "views"],
                 result_rows=[("row1", 100)],
                 summary={"read_rows": "1234", "read_bytes": "56789"},
             )
@@ -124,6 +126,7 @@ def test_query_suite_templates_and_runner_metrics(tmp_path):
         top_k=10,
         warm_runs=2,
     )
+    assert all(r["columns"] == ["page", "views"] and r["rows"] == [["row1", 100]] for r in rows)
     assert len(rows) == 6
     assert all(r["row_count"] == 1 and r["read_rows"] == 1234 and r["read_bytes"] == 56789 for r in rows)
     assert all(r["warm_p95_ms"] >= r["warm_median_ms"] for r in rows)

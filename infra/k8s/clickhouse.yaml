@@ -52,8 +52,8 @@ spec:
               cpu: "500m"
               memory: "1024Mi"
             limits:
-              cpu: "2000m"
-              memory: "4608Mi"
+              cpu: "4000m"
+              memory: "8192Mi"
       volumes:
         - name: init-sql
           configMap:

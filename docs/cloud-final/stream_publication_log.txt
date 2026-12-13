@@ -1,0 +1,20 @@
+Row 1:
+──────
+run_id:             stream-k3s-linode-20261213T021810Z-parity-v2-b10-20261213T074949Z
+session_id:         k3s-linode-20261213T021810Z-parity-v2
+generation_id:      sgen-20261213T084024Z-aeb598
+table_prefix:       stream_pub_sg_20261213T084024_aeb598_
+published_at:       2026-12-13 08:40:24.183
+start_hour:         2026-11-01T00:00:00Z
+end_hour:           2026-11-01T00:00:00Z
+cutoff_hour:        2026-11-01T00:00:00Z
+publication_status: provisional
+coverage_scope:     full
+expected_hours:     1
+complete_hours:     1
+in_progress_hours:  0
+missing_hours:      0
+zero_view_hours:    0
+manifest_uri:
+status:             COMMITTED
+snapshots_json:     {"hourly_traffic_summary": 5656374848974620390, "pageviews_hourly_top": 2973662805337798983}

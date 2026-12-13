@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import argparse
-from datetime import date, datetime
+from datetime import datetime
 import json
 import os
 from pathlib import Path
 import statistics
-import sys
 import time
 from typing import Any
 
@@ -16,10 +15,10 @@ import clickhouse_connect
 
 try:
     from serving.benchmark_raw_vs_preagg import _extract_query_stats
-    from serving.migrations import resolve_active_generation, validate_table_prefix
+    from serving.migrations import resolve_active_generation, validate_identifier, validate_table_prefix
 except ImportError:
     from benchmark_raw_vs_preagg import _extract_query_stats  # type: ignore[no-redef]
-    from migrations import resolve_active_generation, validate_table_prefix  # type: ignore[no-redef]
+    from migrations import resolve_active_generation, validate_identifier, validate_table_prefix  # type: ignore[no-redef]
 
 DEFAULT_QUERIES_DIR = Path(__file__).resolve().parent / "queries"
 
@@ -55,6 +54,7 @@ def run_suite(
     """Run all parameterized ClickHouse queries (1 cold + N warm runs) and collect stats."""
     if warm_runs < 1:
         raise ValueError("warm_runs must be >= 1")
+    database = validate_identifier(database)
     prefix = validate_table_prefix(table_prefix)
     params = {
         "language": language,
@@ -91,6 +91,8 @@ def run_suite(
             {
                 "query": name,
                 "row_count": row_count,
+                "columns": list(cold_res.column_names),
+                "rows": [list(row) for row in cold_res.result_rows],
                 "cold_ms": round(cold_ms, 3),
                 "warm_median_ms": round(statistics.median(warm_latencies), 3),
                 "warm_p95_ms": round(_p95(warm_latencies), 3),
@@ -168,6 +170,7 @@ def main(argv: list[str] | None = None) -> int:
                     "queries": rows,
                 },
                 indent=2,
+                default=str,
             ) + "\n",
             encoding="utf-8",
         )

@@ -35,6 +35,7 @@ ALLOWED_ENGINES: frozenset[str] = frozenset(
     }
 )
 
+_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _TABLE_PREFIX_RE = re.compile(r"^((?:stream_)?pub_[A-Za-z0-9_]+_)?$")
 
 STREAM_GENERATION_TABLE_SHORTS: tuple[str, ...] = (
@@ -267,6 +268,13 @@ def _ch_type_family(ch_type: str) -> str:
     return "other"
 
 
+def validate_identifier(name: str, label: str = "database") -> str:
+    """Validate a ClickHouse identifier (e.g. database name) before SQL formatting."""
+    if not isinstance(name, str) or not _IDENTIFIER_RE.fullmatch(name):
+        raise ValueError(f"Unsafe or malformed ClickHouse {label}: {name!r}")
+    return name
+
+
 def validate_table_prefix(table_prefix: str) -> str:
     """Validate that a generation table prefix is safe for ClickHouse identifier formatting."""
     if not _TABLE_PREFIX_RE.fullmatch(table_prefix):
@@ -278,6 +286,7 @@ def resolve_active_generation(
     ch_client, database: str = "wiki_obs"
 ) -> dict[str, Any] | None:
     """Return the latest COMMITTED publication generation pointer (or None if empty)."""
+    database = validate_identifier(database)
     res = ch_client.query(
         f"""
         SELECT
@@ -566,6 +575,7 @@ def ensure_and_migrate_clickhouse_schema(
     ch_client, database: str = "wiki_obs"
 ) -> dict[str, Any]:
     """Verify schema compatibility, safely migrate v1 ClickHouse tables to v2, and record version."""
+    database = validate_identifier(database)
     tables, columns = _inspect_database(ch_client, database)
     _verify_schema_compatibility(database, tables, columns, ch_client)
 
@@ -816,6 +826,7 @@ def get_stream_create_sql(
     database: str, table_short: str, override_table: str | None = None
 ) -> str:
     """Return additive ClickHouse DDL for isolated stream serving tables and pointer log."""
+    database = validate_identifier(database)
     target = f"{database}.{override_table or table_short}"
     if_not_exists = "" if override_table else "IF NOT EXISTS "
     if table_short == "stream_hourly_traffic_summary":
@@ -875,6 +886,7 @@ def get_stream_create_sql(
 
 def ensure_stream_serving_schema(ch_client, database: str = "wiki_obs") -> None:
     """Idempotently create additive stream serving tables without mutating batch tables."""
+    database = validate_identifier(database)
     ch_client.command(f"CREATE DATABASE IF NOT EXISTS {database}")
     for tbl in (*STREAM_GENERATION_TABLE_SHORTS, "stream_publication_log"):
         ch_client.command(get_stream_create_sql(database, tbl))
@@ -884,6 +896,7 @@ def resolve_active_stream_generation(
     ch_client, database: str = "wiki_obs"
 ) -> dict[str, Any] | None:
     """Return latest active COMMITTED stream generation, or None if disabled/absent."""
+    database = validate_identifier(database)
     try:
         res = ch_client.query(
             f"""

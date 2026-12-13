@@ -1,0 +1,10 @@
+{
+  "mode": "boundary",
+  "boundary_window": "2026-11-05..2026-11-06",
+  "union_rows": 34083,
+  "key_diffs": 0,
+  "z_diffs": 0,
+  "type_diffs": 0,
+  "ep_count_diffs": 0,
+  "exact_boundary_match": true
+}

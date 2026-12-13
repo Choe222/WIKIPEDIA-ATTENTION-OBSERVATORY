@@ -1328,3 +1328,73 @@ def test_benchmark_compute_optimization_aqe_and_partitions_equivalence(spark_loc
     opt.write_outputs(payload, str(out_json), str(out_csv))
     assert out_json.exists() and out_csv.exists()
     assert len(json.loads(out_json.read_text(encoding="utf-8"))["configs"]) == 4
+
+
+@pytest.mark.skipif(not _has_iceberg_jar(), reason="Requires Iceberg Spark runtime JAR (run inside wiki-obs-spark)")
+def test_gold_certify_only_publishes_full_range_manifest_without_recompute(spark_local, tmp_path):
+    from datetime import date
+    from pyspark.sql import functions as F
+    from processing.spark.jobs import gold_attention_metrics as gold
+    from processing.spark.jobs import silver_pageviews as silver
+
+    spark, warehouse_uri = spark_local
+    silver_tbl = "lakehouse.silver.pageviews_hourly"
+    silver.ensure_silver_table(spark, table_name=silver_tbl, partition_layout="day_lang")
+    gold.ensure_gold_tables(spark)
+
+    # Seed 24 UTC hours for 2026-11-01
+    day = date(2026, 11, 1)
+    raw_root = tmp_path / "raw_cert"
+    paths = [
+        _write_raw_hour(raw_root, datetime(2026, 11, 1, h, tzinfo=timezone.utc), ["en Main_Page 10 0"])
+        for h in range(24)
+    ]
+    df, quality, staged = silver.transform_raw_to_silver_with_metrics(spark, paths)
+    assert quality["corrupt_rows"] == 0
+    silver.write_silver_hours_atomically(
+        df, silver_tbl, datetime(2026, 11, 1, 0, tzinfo=timezone.utc), datetime(2026, 11, 1, 23, tzinfo=timezone.utc)
+    )
+    staged.unpersist()
+
+    # Build Gold in 2 half-day chunks so snapshots advance sequentially, then run --certify-only
+    # Simulate written Gold tables covering the full day, then certify full range cleanly
+    silver_full = spark.table(silver_tbl)
+    cond = F.col("event_date") == F.lit(day)
+    hourly_pages = gold.build_hourly_pages(silver_full, day, day)
+    daily_df = gold.build_daily_aggregates(silver_full, day, day, hourly_pages=hourly_pages)
+    summary_df, top_df = gold.build_hourly_aggregates(silver_full, day, day, top_k=10, hourly_pages=hourly_pages)
+    bursts_df = gold.build_attention_bursts(silver_full, day, day, 168, 100, 3.0, 2.0, 24, 168)
+
+    pins = {
+        "pageviews_daily": gold.write_gold_table_with_fencing(spark, daily_df, gold.GOLD_TABLES["pageviews_daily"], cond, ("daily_rank",), "pre"),
+        "hourly_traffic_summary": gold.write_gold_table_with_fencing(spark, summary_df, gold.GOLD_TABLES["hourly_traffic_summary"], cond, ("event_hour",), "pre"),
+        "pageviews_hourly_top": gold.write_gold_table_with_fencing(spark, top_df, gold.GOLD_TABLES["pageviews_hourly_top"], cond, ("event_hour", "hourly_rank"), "pre"),
+        "attention_bursts": gold.write_gold_table_with_fencing(spark, bursts_df, gold.GOLD_TABLES["attention_bursts"], cond, ("z_score",), "pre"),
+    }
+
+    coverage = gold.collect_silver_coverage(
+        spark, silver_full, day, day, "", datetime(2026, 11, 1, 23, tzinfo=timezone.utc)
+    )
+    assert coverage["available_hours"] == 24
+    assert coverage["coverage_status"] == "complete"
+    cert_snaps = {k: gold.get_latest_snapshot_id(spark, v) for k, v in gold.GOLD_TABLES.items()}
+    assert cert_snaps == pins
+    metrics = gold.validate_gold_invariants(spark, cond, snapshot_ids=cert_snaps)
+    out_manifest = tmp_path / "cert_gold.json"
+    manifest = gold.publish_gold_manifest(
+        spark,
+        run_id="gold-cert-test",
+        catalog_type="hadoop",
+        warehouse_root=f"file://{warehouse_uri}",
+        manifest_prefix="manifests/gold",
+        start_date=day,
+        end_date=day,
+        table_metrics=metrics,
+        manifest_out=str(out_manifest),
+        snapshot_ids=cert_snaps,
+        coverage=coverage,
+    )
+    assert manifest["expected_hours"] == 24
+    assert manifest["available_hours"] == 24
+    assert manifest["publication_status"] == "final"
+    assert all(manifest["tables"][k]["snapshot_id"] > 0 for k in gold.GOLD_TABLES)

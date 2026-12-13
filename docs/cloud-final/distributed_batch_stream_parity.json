@@ -1,0 +1,16 @@
+{
+  "mode": "parity",
+  "target_hour": "2026-11-01T00:00:00Z",
+  "silver_table": "lakehouse.silver.pageviews_hourly",
+  "stream_table": "lakehouse.streaming.parity_v2_pageviews",
+  "union_keys": 1797378,
+  "silver_keys": 1797378,
+  "stream_keys": 1797378,
+  "missing_in_stream": 0,
+  "extra_in_stream": 0,
+  "view_mismatches": 0,
+  "duplicate_stream_keys": 0,
+  "silver_total_views": 8330501,
+  "stream_total_views": 8330501,
+  "exact_parity": true
+}

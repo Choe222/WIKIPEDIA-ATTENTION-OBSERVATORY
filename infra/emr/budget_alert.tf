@@ -7,7 +7,7 @@ variable "enable_budget_alert" {
 variable "budget_limit_usd" {
   description = "Monthly AWS Budgets alert threshold in USD when enable_budget_alert is true."
   type        = number
-  default     = 50
+  default     = null
 }
 
 variable "budget_alert_email" {
@@ -24,9 +24,16 @@ resource "aws_budgets_budget" "monthly_cost" {
 
   name         = "wiki-obs-monthly-budget"
   budget_type  = "COST"
-  limit_amount = format("%.2f", var.budget_limit_usd)
+  limit_amount = var.budget_limit_usd == null ? null : format("%.2f", var.budget_limit_usd)
   limit_unit   = "USD"
   time_unit    = "MONTHLY"
+
+  lifecycle {
+    precondition {
+      condition     = try(var.budget_limit_usd >= 0.01, false) && trimspace(var.budget_alert_email) != ""
+      error_message = "Set a positive budget_limit_usd and budget_alert_email when enabling alerts."
+    }
+  }
 
   notification {
     comparison_operator        = "GREATER_THAN"

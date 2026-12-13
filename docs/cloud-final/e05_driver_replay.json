@@ -1,0 +1,31 @@
+{
+  "bucket": "example-bucket",
+  "completed_at": "2026-12-13T08:17:46.790795+00:00",
+  "end_hour": "2026-11-01T00:00:00Z",
+  "hours": [
+    {
+      "canonical_checksum": "d177a1376f811f51a8d5ad57b1d64f62ec517f526f217a70fe3dacf69590a17c",
+      "completion_delivered": 1,
+      "coverage_scope": "subset",
+      "delivered": 10000,
+      "effective_rate_eps": 499.901,
+      "enqueued": 10000,
+      "event_hour": "2026-11-01T00:00:00Z",
+      "expected_record_count": 10000,
+      "expected_total_views": 21694,
+      "failed": 0,
+      "pending_after_flush": 0,
+      "source_key": "raw/pageviews/year=2026/month=11/day=01/hour=00/pageviews-20261101-000000.gz",
+      "source_revision": 1,
+      "speedup_factor": 0.0
+    }
+  ],
+  "rate_limit": 500.0,
+  "run_id": "k3s-linode-20261213T021810Z-e05-driver",
+  "source_revision": 1,
+  "speedup_factor": 0.0,
+  "start_hour": "2026-11-01T00:00:00Z",
+  "started_at": "2026-12-13T08:17:26.408859+00:00",
+  "topic": "wiki.stream.e05.driver.k3s-linode-20261213T021810Z",
+  "total_delivered": 10000
+}

@@ -2006,3 +2006,48 @@ def test_regression_gold_snapshot_fencing_rejects_non_null_parent_on_first_commi
             before_snap=None,
             fence_token=1,
         )
+
+
+def test_final_manifest_requires_all_declared_hours():
+    manifest_mod = _import_manifest_module()
+    m = dict(_valid_v2_manifest(), coverage_status="complete", publication_status="final")
+    with pytest.raises(manifest_mod.ManifestValidationError, match="coverage"):
+        manifest_mod.validate_publication_manifest(m)
+    m.update(available_hours=24, unpublished_hours=[], expected_through_cutoff_hours=24,
+             cutoff_hour="2026-11-16T23:00:00Z")
+    manifest_mod.validate_publication_manifest(m)
+    for change in ({"start_date": "2026-11-01"}, {"missing_hours": ["2026-11-16T09:00:00Z"]}):
+        with pytest.raises(manifest_mod.ManifestValidationError, match="coverage"):
+            manifest_mod.validate_publication_manifest({**m, **change})
+
+
+def test_iceberg_s3_properties_custom_endpoint(monkeypatch):
+    loader = _import_loader()
+
+    class _Creds:
+        access_key = "AKTEST"
+        secret_key = "SKTEST"
+        token = None
+
+    class _SessionStub:
+        def __init__(self, region_name: str = "") -> None:
+            self.region_name = region_name
+
+        def get_credentials(self):
+            return self
+
+        def get_frozen_credentials(self):
+            return _Creds()
+
+    monkeypatch.setattr(loader.boto3, "Session", _SessionStub)
+    monkeypatch.delenv("S3_ENDPOINT", raising=False)
+    monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
+    monkeypatch.delenv("AWS_ENDPOINT_URL_S3", raising=False)
+
+    props_aws, _, _ = loader.get_iceberg_s3_properties_with_expiry("ap-southeast-2")
+    assert "s3.endpoint" not in props_aws
+
+    monkeypatch.setenv("S3_ENDPOINT", "https://sg-sin-1.linodeobjects.com")
+    props_linode, _, _ = loader.get_iceberg_s3_properties_with_expiry("sg-sin-1")
+    assert props_linode["s3.endpoint"] == "https://sg-sin-1.linodeobjects.com"
+    assert props_linode["s3.path-style-access"] == "true"

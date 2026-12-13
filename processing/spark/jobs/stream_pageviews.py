@@ -19,32 +19,12 @@ except ImportError:
 from pyspark.sql import DataFrame, SparkSession, Window, functions as F, types as T
 from pyspark.sql.streaming import StreamingQueryListener
 
-try:
-    from processing.common.normalization import (
-        EMPTY_CANONICAL_CHECKSUM,
-        build_versioned_line_id,
-        compute_source_version,
-    )
-except ImportError:  # Standalone single-file EMR Serverless submit fallback
-    EMPTY_CANONICAL_CHECKSUM = "0" * 64
-
-    def compute_source_version(payload_digest_or_etag: str) -> str:
-        raw = str(payload_digest_or_etag).strip().strip('"').strip("'")
-        if not raw:
-            raise ValueError("payload_digest_or_etag must be a non-empty string")
-        if raw.lower().startswith("sha256:"):
-            digest = raw.split(":", 1)[1].strip().lower()
-            if not digest:
-                raise ValueError("sha256: source version must include a non-empty digest")
-            return f"sha256:{digest[:12]}"
-        if re.fullmatch(r"[0-9a-fA-F]{64}", raw):
-            return f"sha256:{raw[:12].lower()}"
-        return raw.replace("|", "-")
-
-    def build_versioned_line_id(event_hour_iso: str, source_version: str, line_no: int) -> str:
-        if not event_hour_iso or not source_version or line_no < 0:
-            raise ValueError("Invalid arguments for build_versioned_line_id")
-        return f"{event_hour_iso}|{source_version}|{line_no}"
+from processing.common.normalization import (
+    EMPTY_CANONICAL_CHECKSUM,
+    build_versioned_line_id,
+    compute_source_version,
+)
+from processing.common.s3a import apply_s3a_configs
 
 
 logging.basicConfig(
@@ -125,6 +105,12 @@ class MetricsListener(StreamingQueryListener):
             dropped_late,
         )
 
+        for source in p.sources:
+            logger.info(
+                "STREAM OFFSETS batch=%s end=%s latest=%s",
+                p.batchId, source.endOffset, source.latestOffset,
+            )
+
     def onQueryTerminated(self, event):
         logger.info("STREAM TERMINATED id=%s exception=%s", event.id, event.exception)
 
@@ -170,15 +156,7 @@ def create_spark_session(
             "spark.sql.catalog.lakehouse.warehouse", warehouse_path
         )
         if warehouse_path.startswith("s3a://"):
-            builder = (
-                builder.config(
-                    "spark.hadoop.fs.s3a.aws.credentials.provider",
-                    "com.amazonaws.auth.DefaultAWSCredentialsProviderChain",
-                )
-                .config("spark.hadoop.fs.s3a.endpoint", f"s3.{region}.amazonaws.com")
-                .config("spark.hadoop.fs.s3a.endpoint.region", region)
-                .config("spark.hadoop.fs.s3a.fast.upload", "true")
-            )
+            builder = apply_s3a_configs(builder, region, fast_upload=True)
     return builder.getOrCreate()
 
 
@@ -1084,6 +1062,14 @@ def _write_json_text_atomic(spark: SparkSession, uri: str, content: str) -> None
     parent = target_path.getParent()
     if parent is not None and not fs.exists(parent):
         fs.mkdirs(parent)
+    if uri.startswith(("s3://", "s3a://")):
+        out = fs.create(target_path, True)
+        try:
+            out.write(content.encode("utf-8"))
+        finally:
+            out.close()
+        return
+
     tmp_uri = f"{uri}.{uuid.uuid4().hex}.tmp"
     tmp_path = jvm.org.apache.hadoop.fs.Path(tmp_uri)
     out = fs.create(tmp_path, True)
@@ -2030,6 +2016,12 @@ def main(argv: list[str] | None = None) -> int:
         f"{checkpoint_scheme}://{args.bucket}/{args.warehouse_prefix.strip('/')}/manifests/stream/{session_id}"
     )
 
+    return run_stream(spark, args, checkpoint_path, session_id, manifest_dir)
+
+
+def run_stream(
+    spark: SparkSession, args: argparse.Namespace, checkpoint_path: str, session_id: str, manifest_dir: str
+) -> int:
     try:
         validate_or_init_checkpoint_version(spark, checkpoint_path)
         ensure_streaming_table(

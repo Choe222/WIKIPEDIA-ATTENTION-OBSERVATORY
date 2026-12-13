@@ -365,9 +365,11 @@ PY
 for spec in ${GOLD_CHUNKS}; do
     IFS=: read -r g_idx g_start g_end <<< "${spec}"
     GOLD_MANIFEST="${OUT_DIR}/gold_chunks/gold_${g_start}_${g_end}.json"
+    if [[ ! "${g_start}" > "${START_DATE}" && ! "${g_end}" < "${START_DATE}" ]]; then
+        PUBLICATION_CHUNK="${GOLD_MANIFEST}"
+    fi
     if [[ "${SKIP_EXISTING_GOLD}" == "true" && -s "${GOLD_MANIFEST}" ]]; then
         echo "Gold chunk ${g_idx} (${g_start} -> ${g_end}) already committed; skipping."
-        cp "${GOLD_MANIFEST}" "${OUT_DIR}/gold_publication_manifest.json"
         continue
     fi
     echo "Gold chunk ${g_idx}: ${g_start} -> ${g_end} (cores=${GOLD_EXEC_CORES})"
@@ -399,8 +401,8 @@ for spec in ${GOLD_CHUNKS}; do
             exit 1
         fi
     fi
-    cp "${GOLD_MANIFEST}" "${OUT_DIR}/gold_publication_manifest.json"
 done
+cp "${PUBLICATION_CHUNK:?No Gold chunk covers START_DATE}" "${OUT_DIR}/gold_publication_manifest.json"
 
 run_spark 4 "${DRIVER_MEM}" "${EXEC_MEM}" 64 iceberg_maintenance.py \
     --bucket "${BUCKET}" --region "${AWS_REGION}" \
@@ -743,6 +745,19 @@ kubectl -n wiki-obs scale deployment kafka --replicas=0 >/dev/null 2>&1 || true
 fi
 
 echo "=== [11/12] Serving ClickHouse Load, E01, Q04, A04, A06 Bursts & Dashboard Check ==="
+SERVING_END=$("${PYTHON_BIN}" - "${OUT_DIR}/gold_publication_manifest.json" "${S3A_WAREHOUSE}" "${START_DATE}" "${END_DATE}" <<'PYTHON'
+import json, sys
+from pathlib import Path
+from processing.common.manifest import validate_publication_manifest
+
+path, warehouse, start, end = sys.argv[1:]
+manifest = validate_publication_manifest(json.loads(Path(path).read_text()), "hadoop", warehouse, start, start)
+if manifest.get("publication_status") != "final" or end < start:
+    raise SystemExit("Acceptance requires a final Gold interval and ordered dates")
+print(min(end, manifest["end_date"]))
+PYTHON
+)
+echo "Pinned serving interval: ${START_DATE}..${SERVING_END} (requested through ${END_DATE})"
 kubectl -n wiki-obs scale deployment clickhouse dashboard --replicas=1
 kubectl -n wiki-obs rollout status deployment/clickhouse --timeout=180s
 kubectl -n wiki-obs rollout status deployment/dashboard --timeout=180s
@@ -750,15 +765,17 @@ kubectl -n wiki-obs rollout status deployment/dashboard --timeout=180s
 docker run --rm --network host -u "$(id -u):$(id -g)" -e HOME=/tmp "${SERVING_IMG}" \
     python /app/migrations.py --host 127.0.0.1 --port 8123 --database wiki_obs --user wiki_obs
 
+# A chunk manifest only certifies its own interval. Serve the requested dates only if covered.
 t0=$(date +%s)
-docker run --rm --network host -u "$(id -u):$(id -g)" -e HOME=/tmp "${SERVING_IMG}" \
+docker run --rm --network host -u "$(id -u):$(id -g)" -e HOME=/tmp \
+    -v "${OUT_DIR}:/evidence:ro" "${SERVING_IMG}" \
     python /app/load_clickhouse.py \
     --bucket "${BUCKET}" --region "${AWS_REGION}" \
     --ch-host 127.0.0.1 --ch-port 8123 --database wiki_obs --ch-user wiki_obs \
     --catalog-type hadoop --warehouse-prefix "${WAREHOUSE_PREFIX}" \
-    --ignore-manifest \
+    --require-manifest --manifest-uri /evidence/gold_publication_manifest.json \
     --batch-rows 200000 \
-    --start-date "${START_DATE}" --end-date "${END_DATE}"
+    --start-date "${START_DATE}" --end-date "${SERVING_END}"
 T_CH_LOAD=$(( $(date +%s) - t0 ))
 
 if [[ "${SKIP_E01}" != "true" || ! -s "${OUT_DIR}/e01_raw_vs_preagg.json" ]]; then
@@ -778,13 +795,14 @@ docker run --rm --network host -u "$(id -u):$(id -g)" -e HOME=/tmp \
     "${SERVING_IMG}" \
     python /app/run_query_suite.py \
     --ch-host 127.0.0.1 --ch-port 8123 --database wiki_obs --ch-user wiki_obs \
-    --start-date "${START_DATE}" --end-date "${END_DATE}" \
+    --start-date "${START_DATE}" --end-date "${SERVING_END}" \
     --output-json "${OUT_DIR}/query_suite.json" | tee "${OUT_DIR}/query_suite.md"
 
 docker run --rm --network host -u "$(id -u):$(id -g)" -e HOME=/tmp -v "${OUT_DIR}:${OUT_DIR}" "${SERVING_IMG}" \
     python /app/analyze_burst_sensitivity.py \
-    --ch-host 127.0.0.1 --ch-port 8123 --database wiki_obs --ch-user wiki_obs \
-    --language en --limit-pages 200 \
+    --source-s3-raw --bucket "${BUCKET}" --region "${AWS_REGION}" \
+    --start-hour "${SILVER_START_HOUR}" --end-hour "${SERVING_END}T23" \
+    --language en --lookback-hours 168 --limit-pages 200 \
     --output-json "${OUT_DIR}/sensitivity.json" --output-csv "${OUT_DIR}/sensitivity.csv"
 
 docker run --rm -i --network host -u "$(id -u):$(id -g)" -e HOME=/tmp -v "${OUT_DIR}:${OUT_DIR}" "${SERVING_IMG}" \

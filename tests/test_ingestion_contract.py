@@ -7,6 +7,7 @@ import io
 import json
 from unittest.mock import MagicMock, patch
 
+import pytest
 from botocore.exceptions import ClientError
 
 from ingestion import ingest_pageviews as ing
@@ -25,12 +26,12 @@ class _FakeS3:
         _, meta = self.objects[Key]
         return {"Metadata": dict(meta)}
 
-    def upload_fileobj(self, Fileobj, Bucket: str, Key: str, ExtraArgs=None):
-        meta = (ExtraArgs or {}).get("Metadata", {})
-        self.objects[Key] = (Fileobj.read(), dict(meta))
-
-    def put_object(self, Bucket: str, Key: str, Body: bytes, ContentType: str = ""):
-        self.objects[Key] = (Body, {"content_type": ContentType})
+    def put_object(self, Bucket, Key, Body, ContentType, Metadata=None, IfNoneMatch=None, **kwargs):
+        if IfNoneMatch == "*" and Key in self.objects:
+            raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
+        data = Body.read() if hasattr(Body, "read") else Body
+        self.objects[Key] = (data, Metadata or {})
+        return {"VersionId": "v1"}
 
 
 class _FakeResponse:
@@ -166,3 +167,82 @@ def test_ingest_detects_domain_metadata_mismatch_and_supports_overwrite():
     assert res_skip["sha256"] == expected_sha
     assert res_skip["compressed_bytes"] == res_overwrite["compressed_bytes"]
     assert fake_session.get.call_count == 0
+
+def test_original_is_immutable_and_retry_checks_source():
+    client = _FakeS3()
+    session = MagicMock()
+    ts = datetime(2026, 11, 1, tzinfo=timezone.utc)
+    raw = _gzip_bytes("en A 1 0\nfr B 2 0\n")
+    changed = _gzip_bytes("en A 3 0\n")
+    session.get.side_effect = [_FakeResponse(200, b) for b in (raw, raw, changed)]
+    args = (session, client, "test", ts, {b"en"})
+    result = ing.ingest_hour(*args)
+    original = result["original_key"]
+    assert client.objects[original][0] == raw
+    assert result["original_sha256"] == hashlib.sha256(raw).hexdigest()
+    assert result["original_bytes"] == len(raw)
+    selected = result["s3_key"]
+    assert gzip.decompress(client.objects[selected][0]) == b"en A 1 0\n"
+    assert ing.ingest_hour(*args)["original_sha256"] == result["original_sha256"]
+    del client.objects[selected]
+    assert ing.ingest_hour(*args)["sha256"] == result["sha256"]
+    del client.objects[selected]
+    with pytest.raises(ValueError, match="conflict"):
+        ing.ingest_hour(*args)
+    assert selected not in client.objects
+    assert client.objects[original][0] == raw
+
+
+def test_backfill_originals_updates_legacy_object_and_then_skips():
+    client = _FakeS3()
+    session = MagicMock()
+    ts = datetime(2026, 11, 2, 1, tzinfo=timezone.utc)
+    selected_key = ing.build_s3_key(ts, prefix="raw/pageviews")
+    original_key = ing.build_s3_key(ts, prefix="raw/originals")
+    raw = _gzip_bytes("en Main_Page 100 0\nfr Other 50 0\n")
+
+    # Simulate legacy raw/pageviews object lacking original_sha256 / raw/originals/
+    legacy_selected = _gzip_bytes("en Main_Page 100 0\n")
+    client.put_object(
+        Bucket="test",
+        Key=selected_key,
+        Body=io.BytesIO(legacy_selected),
+        ContentType="application/gzip",
+        Metadata={
+            "domains": "en,en.m,vi,vi.m",
+            "total_rows": "2",
+            "kept_rows": "1",
+            "raw_bytes": str(len(b"en Main_Page 100 0\n")),
+            "compressed_bytes": str(len(legacy_selected)),
+            "sha256": hashlib.sha256(legacy_selected).hexdigest(),
+        },
+    )
+    assert original_key not in client.objects
+
+    session.get.return_value = _FakeResponse(200, raw)
+    res = ing.ingest_hour(
+        session=session,
+        s3_client=client,
+        bucket="test",
+        ts=ts,
+        target_domains={b"en", b"en.m", b"vi", b"vi.m"},
+        backfill_originals=True,
+    )
+    assert res["status"] == "uploaded"
+    assert client.objects[original_key][0] == raw
+    assert res["original_sha256"] == hashlib.sha256(raw).hexdigest()
+    assert client.objects[selected_key][1]["original_sha256"] == res["original_sha256"]
+
+    # Second call with backfill_originals=True skips cleanly without HTTP call
+    session.get.reset_mock()
+    res_skip = ing.ingest_hour(
+        session=session,
+        s3_client=client,
+        bucket="test",
+        ts=ts,
+        target_domains={b"en", b"en.m", b"vi", b"vi.m"},
+        backfill_originals=True,
+    )
+    assert res_skip["status"] == "skipped"
+    assert res_skip["original_sha256"] == res["original_sha256"]
+    assert session.get.call_count == 0

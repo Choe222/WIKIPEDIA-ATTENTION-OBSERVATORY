@@ -10,6 +10,8 @@ from typing import Any, Callable
 
 from pyspark.sql import SparkSession
 
+from processing.common.s3a import apply_s3a_configs
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s",
@@ -66,14 +68,7 @@ def create_spark_session(
             "spark.sql.catalog.lakehouse.warehouse", warehouse_path
         )
         if warehouse_path.startswith("s3a://"):
-            builder = (
-                builder.config(
-                    "spark.hadoop.fs.s3a.aws.credentials.provider",
-                    "com.amazonaws.auth.DefaultAWSCredentialsProviderChain",
-                )
-                .config("spark.hadoop.fs.s3a.endpoint", f"s3.{region}.amazonaws.com")
-                .config("spark.hadoop.fs.s3a.endpoint.region", region)
-            )
+            builder = apply_s3a_configs(builder, region, fast_upload=False)
     return builder.getOrCreate()
 
 

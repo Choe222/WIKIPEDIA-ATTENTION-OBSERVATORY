@@ -1,0 +1,28 @@
+2026-12-13 08:40:23,630 INFO Found credentials in environment variables.
+2026-12-13 08:40:23,932 INFO Found endpoint for s3 via: environment_service.
+2026-12-13 08:40:24,407 INFO Found credentials in environment variables.
+2026-12-13 08:40:24,474 INFO Resolved Iceberg metadata (hadoop): s3://example-bucket/iceberg-warehouse-k3s-v2-stream/streaming/parity_v2_hourly_summary/metadata/v2.metadata.json
+2026-12-13 08:40:24,712 INFO Defaulting to PyArrow FileIO
+2026-12-13 08:40:25,396 INFO Published 2 rows (views=8330501) into wiki_obs.stream_pub_sg_20261213T084024_aeb598_stream_hourly_traffic_summary partition 2026-11-01 atomically
+2026-12-13 08:40:25,418 INFO Resolved Iceberg metadata (hadoop): s3://example-bucket/iceberg-warehouse-k3s-v2-stream/streaming/parity_v2_hourly_top/metadata/v2.metadata.json
+2026-12-13 08:40:25,530 INFO Defaulting to PyArrow FileIO
+2026-12-13 08:40:26,080 INFO Published 200 rows (views=482278) into wiki_obs.stream_pub_sg_20261213T084024_aeb598_stream_pageviews_hourly_top partition 2026-11-01 atomically
+{
+  "counts": {
+    "hourly_traffic_summary": 2,
+    "pageviews_hourly_top": 200
+  },
+  "generation_id": "sgen-20261213T084024Z-aeb598",
+  "load_bytes": 7815,
+  "load_elapsed_ms": 1998,
+  "load_rows": 202,
+  "peak_rss_mb": 175.55,
+  "run_id": "stream-k3s-linode-20261213T021810Z-parity-v2-b10-20261213T074949Z",
+  "session_id": "k3s-linode-20261213T021810Z-parity-v2",
+  "snapshots": {
+    "hourly_traffic_summary": 5656374848974620390,
+    "pageviews_hourly_top": 2973662805337798983
+  },
+  "status": "committed",
+  "table_prefix": "stream_pub_sg_20261213T084024_aeb598_"
+}

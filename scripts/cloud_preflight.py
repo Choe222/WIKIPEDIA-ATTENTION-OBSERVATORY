@@ -94,13 +94,23 @@ def run_offline_preflight(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
     )
     add("watchdog_and_iam_policies", iam_ok, "watchdog lambda/tf and scoped IAM templates present")
 
-    # 6. Tracked files contain no secrets/state/excluded reference docs
+    # 6. Tracked files contain no secrets/state/excluded temporary artifacts
     tracked = subprocess.run(
         ["git", "ls-files"], cwd=str(repo_root), capture_output=True, text=True, check=True
     ).stdout.splitlines()
+    excluded_files = {
+        ".env",
+        "task.md",
+        "reports/presentation/SPEAKER_NOTES.md",
+        "docs/cloud-final/cost_ledger.json",
+        "agent_prompt.md",
+        "BDSP_6_Project_Topics_2026.pdf",
+    }
     bad_tracked = [
         p for p in tracked
-        if p == ".env" or p.endswith((".tfstate", ".pem", ".key", ".tfvars")) or p.startswith("docs/")
+        if p in excluded_files
+        or p.endswith((".tfstate", ".pem", ".key", ".tfvars"))
+        or p.startswith(("results/", ".agent/", ".agents/", ".local/"))
     ]
     add("git_hygiene", len(bad_tracked) == 0, f"forbidden_tracked={bad_tracked}")
 

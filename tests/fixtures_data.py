@@ -16,6 +16,8 @@ BASE_HOUR = datetime(2026, 11, 16, 0, tzinfo=timezone.utc)
 STANDARD_RAW_LINES: list[str] = [
     "en Main_Page 1200 0",
     "en.m Main_Page 800 0",
+    'en "Quoted" 12 0',
+    r'vi.m A\B 13 0',
     "en C++ 150 0",
     "en 100%_Pure 75 0",
     "en OpenAI_GPT 300 0",
@@ -36,6 +38,8 @@ STANDARD_RAW_LINES: list[str] = [
 STANDARD_EXPECTED_AGGREGATES: dict[tuple[str, str, str], int] = {
     ("en", "desktop", "Main_Page"): 1200,
     ("en", "mobile", "Main_Page"): 800,
+    ("en", "desktop", '"Quoted"'): 12,
+    ("vi", "mobile", r"A\B"): 13,
     ("en", "desktop", "C++"): 150,
     ("en", "desktop", "100%_Pure"): 75,
     ("en", "desktop", "OpenAI_GPT"): 350,
@@ -57,6 +61,8 @@ ALL_EXCLUDED_RAW_LINES: list[str] = [
 CORRECTED_RAW_LINES: list[str] = [
     "en Main_Page 1500 0",
     "en.m Main_Page 900 0",
+    'en "Quoted" 12 0',
+    r'vi.m A\B 13 0',
     "en C++ 150 0",
     "en 100%_Pure 75 0",
     "vi L%C3%AA_Qu%E1%BB%91c_Phong 400 0",
@@ -67,6 +73,8 @@ CORRECTED_RAW_LINES: list[str] = [
 CORRECTED_EXPECTED_AGGREGATES: dict[tuple[str, str, str], int] = {
     ("en", "desktop", "Main_Page"): 1500,
     ("en", "mobile", "Main_Page"): 900,
+    ("en", "desktop", '"Quoted"'): 12,
+    ("vi", "mobile", r"A\B"): 13,
     ("en", "desktop", "C++"): 150,
     ("en", "desktop", "100%_Pure"): 75,
     ("vi", "desktop", "Lê_Quốc_Phong"): 400,

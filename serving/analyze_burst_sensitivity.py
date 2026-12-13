@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import csv
 from datetime import datetime, timedelta, timezone
+import gzip
+import heapq
 import json
 import math
 from pathlib import Path
 import sys
+import tempfile
 from typing import Any
 
 try:
@@ -39,7 +43,7 @@ def _to_epoch(value: Any) -> int:
 def evaluate_causal_bursts_python(
     hourly_rows: list[dict[str, Any]],
     *,
-    lookback_hours: int = 48,
+    lookback_hours: int = 168,
     min_baseline_hours: int = 24,
     min_views: int = 100,
     z_threshold: float = 3.0,
@@ -143,7 +147,7 @@ def run_sensitivity_grid(
     z_thresholds: tuple[float, ...] = (2.5, 3.0, 4.0),
     ratio_thresholds: tuple[float, ...] = (1.5, 2.0, 3.0),
     min_views_list: tuple[int, ...] = (50, 100, 250),
-    lookback_hours: int = 48,
+    lookback_hours: int = 168,
     min_baseline_hours: int = 24,
     episode_horizon_hours: int = 168,
 ) -> list[dict[str, Any]]:
@@ -206,9 +210,160 @@ def build_synthetic_demo_series() -> list[dict[str, Any]]:
     return rows
 
 
+def _scan_peaks_worker(args: tuple[str, tuple[str, ...]]) -> dict[str, int]:
+    """Scan one gzipped Wikimedia dump for high-traffic candidate titles."""
+    gz_path_str, allowed_domains = args
+    try:
+        from processing.common.normalization import normalize_raw_pageview_line
+    except ImportError:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from processing.common.normalization import normalize_raw_pageview_line
+
+    allowed_bytes = {d.encode("ascii") for d in allowed_domains}
+    peaks: dict[str, int] = {}
+    with gzip.open(gz_path_str, "rb") as gz:
+        for raw_line in gz:
+            sp = raw_line.find(b" ")
+            if sp <= 0 or raw_line[:sp] not in allowed_bytes:
+                continue
+            parsed = normalize_raw_pageview_line(raw_line, allowed_domains=allowed_domains)
+            if parsed is None:
+                continue
+            _lang, _plat, title, views = parsed
+            if views >= 200 and views > peaks.get(title, 0):
+                peaks[title] = views
+    return peaks
+
+
+def _extract_selected_worker(args: tuple[datetime, str, tuple[str, ...], frozenset[str]]) -> tuple[datetime, dict[str, int]]:
+    """Aggregate exact hourly views for selected titles from one gzipped dump."""
+    dt, gz_path_str, allowed_domains, selected_titles = args
+    try:
+        from processing.common.normalization import normalize_raw_pageview_line
+    except ImportError:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from processing.common.normalization import normalize_raw_pageview_line
+
+    allowed_bytes = {d.encode("ascii") for d in allowed_domains}
+    counts: dict[str, int] = {}
+    with gzip.open(gz_path_str, "rb") as gz:
+        for raw_line in gz:
+            sp = raw_line.find(b" ")
+            if sp <= 0 or raw_line[:sp] not in allowed_bytes:
+                continue
+            parsed = normalize_raw_pageview_line(raw_line, allowed_domains=allowed_domains)
+            if parsed is None:
+                continue
+            _lang, _plat, title, views = parsed
+            if title in selected_titles:
+                counts[title] = counts.get(title, 0) + views
+    return dt, counts
+
+
+def load_hourly_series_from_s3_raw(
+    *,
+    bucket: str,
+    region: str,
+    start_hour: str,
+    end_hour: str,
+    language: str = "en",
+    limit_pages: int = 200,
+    workers: int = 8,
+    seed_bursts_json: str = "",
+    cache_dir: str = "",
+) -> list[dict[str, Any]]:
+    """Build complete causal hourly series from S3 raw dumps without ClickHouse baseline truncation."""
+    import boto3
+
+    start_dt = datetime.strptime(start_hour, "%Y-%m-%dT%H").replace(tzinfo=timezone.utc)
+    end_dt = datetime.strptime(end_hour, "%Y-%m-%dT%H").replace(tzinfo=timezone.utc)
+    if end_dt < start_dt:
+        raise ValueError("--end-hour must be >= --start-hour")
+
+    hours: list[datetime] = []
+    cur = start_dt
+    while cur <= end_dt:
+        hours.append(cur)
+        cur += timedelta(hours=1)
+
+    seed_titles: set[str] = set()
+    if seed_bursts_json:
+        seed_data = json.loads(Path(seed_bursts_json).read_text(encoding="utf-8"))
+        for item in seed_data.get(language, []):
+            if item.get("page_title"):
+                seed_titles.add(str(item["page_title"]))
+
+    allowed_domains = (language, f"{language}.m")
+    s3 = boto3.Session(region_name=region).client("s3")
+
+    tmp_ctx = tempfile.TemporaryDirectory(prefix="wiki_sens_") if not cache_dir else None
+    work_path = Path(cache_dir) if cache_dir else Path(tmp_ctx.name)  # type: ignore[union-attr]
+    work_path.mkdir(parents=True, exist_ok=True)
+    try:
+        def _download_hour(idx_dt: tuple[int, datetime]) -> tuple[int, datetime, Path]:
+            idx, dt = idx_dt
+            local_gz = work_path / f"{bucket}-{dt:%Y%m%d-%H}.gz"
+            if not (local_gz.exists() and local_gz.stat().st_size > 0):
+                key = (
+                    f"raw/pageviews/year={dt:%Y}/month={dt:%m}/day={dt:%d}/hour={dt:%H}/"
+                    f"pageviews-{dt:%Y%m%d-%H}0000.gz"
+                )
+                s3.download_file(bucket, key, str(local_gz))
+            return idx, dt, local_gz
+
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+            local_files = sorted(ex.map(_download_hour, enumerate(hours)), key=lambda x: x[0])
+
+        warmup_cutoff = min(len(local_files) - 1, 24)
+        sample_indices = set(range(warmup_cutoff, len(local_files), max(1, (len(local_files) - warmup_cutoff) // 24)))
+        sample_indices.add(len(local_files) - 1)
+
+        candidate_peaks: dict[str, int] = {}
+        peak_jobs = [(str(f[2]), allowed_domains) for f in local_files if f[0] in sample_indices]
+        with ProcessPoolExecutor(max_workers=max(1, workers)) as pex:
+            for peaks in pex.map(_scan_peaks_worker, peak_jobs):
+                for title, v in peaks.items():
+                    if v > candidate_peaks.get(title, 0):
+                        candidate_peaks[title] = v
+
+        top_candidates = [
+            title
+            for title, _ in heapq.nlargest(max(1, limit_pages), candidate_peaks.items(), key=lambda kv: kv[1])
+        ]
+        selected_titles = frozenset(set(top_candidates) | seed_titles)
+
+        extract_jobs = [(dt, str(gz_path), allowed_domains, selected_titles) for _idx, dt, gz_path in local_files]
+        series_rows: list[dict[str, Any]] = []
+        with ProcessPoolExecutor(max_workers=max(1, workers)) as pex:
+            for dt, counts in pex.map(_extract_selected_worker, extract_jobs):
+                for title in selected_titles:
+                    v = counts.get(title, 0)
+                    if v > 0:
+                        series_rows.append(
+                            {
+                                "event_hour": dt,
+                                "language": language,
+                                "page_title": title,
+                                "hourly_views": v,
+                            }
+                        )
+        return series_rows
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fixture-demo", action="store_true", help="Run on deterministic synthetic series without ClickHouse")
+    parser.add_argument("--source-s3-raw", action="store_true", help="Build full causal series directly from S3 raw hourly dumps")
+    parser.add_argument("--bucket", default="", help="S3 lakehouse bucket when --source-s3-raw is set")
+    parser.add_argument("--region", default="ap-southeast-2", help="AWS region")
+    parser.add_argument("--start-hour", default="2026-11-01T00", help="Start UTC hour YYYY-MM-DDTHH for --source-s3-raw")
+    parser.add_argument("--end-hour", default="2026-11-04T23", help="End UTC hour YYYY-MM-DDTHH for --source-s3-raw")
+    parser.add_argument("--workers", type=int, default=8, help="Parallel worker processes/threads for S3 raw scanning")
+    parser.add_argument("--seed-bursts-json", default="", help="Optional A06 historical bursts JSON to seed top bursting titles")
+    parser.add_argument("--cache-dir", default="", help="Optional local cache directory for downloaded S3 .gz hours")
     parser.add_argument("--ch-host", default="clickhouse", help="ClickHouse host (if querying live table)")
     parser.add_argument("--ch-port", type=int, default=8123, help="ClickHouse HTTP port")
     parser.add_argument("--ch-user", default="wiki_obs", help="ClickHouse username")
@@ -216,7 +371,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--database", default="wiki_obs", help="ClickHouse database")
     parser.add_argument("--language", default="en", choices=["en", "vi"], help="Target language filter for live mode")
     parser.add_argument("--limit-pages", type=int, default=200, help="Max candidate bursting pages to fetch in live mode")
-    parser.add_argument("--lookback-hours", type=int, default=48, help="Causal lookback window hours")
+    parser.add_argument("--lookback-hours", type=int, default=168, help="Causal lookback window hours")
     parser.add_argument("--min-baseline-hours", type=int, default=24, help="Minimum observed baseline hours")
     parser.add_argument("--output-json", default="", help="Optional JSON output file")
     parser.add_argument("--output-csv", default="", help="Optional CSV output file")
@@ -227,6 +382,20 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.fixture_demo:
         hourly_rows = build_synthetic_demo_series()
+    elif args.source_s3_raw:
+        if not args.bucket:
+            raise ValueError("--bucket is required with --source-s3-raw")
+        hourly_rows = load_hourly_series_from_s3_raw(
+            bucket=args.bucket,
+            region=args.region,
+            start_hour=args.start_hour,
+            end_hour=args.end_hour,
+            language=args.language,
+            limit_pages=args.limit_pages,
+            workers=args.workers,
+            seed_bursts_json=args.seed_bursts_json,
+            cache_dir=args.cache_dir,
+        )
     else:
         import clickhouse_connect
 
@@ -274,7 +443,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.output_json:
         p = Path(args.output_json)
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps({"rows": grid}, indent=2) + "\n", encoding="utf-8")
+        p.write_text(json.dumps({
+            "source": "fixture" if args.fixture_demo else "raw" if args.source_s3_raw else "burst_rows_only",
+            "language": args.language,
+            "observations": len(hourly_rows),
+            "rows": grid,
+        }, indent=2) + "\n", encoding="utf-8")
 
     if args.output_csv and grid:
         p = Path(args.output_csv)

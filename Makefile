@@ -7,9 +7,9 @@ REPLAY_IMG   := wiki-obs-replay:0.1
 STREAM_NET   := wiki-obs-stream
 
 SPARK_IMG          := wiki-obs-spark:0.1
-SPARK_MASTER       ?= local[16]
-SPARK_DRIVER_MEM   ?= 44g
-SPARK_STREAM_MEM   ?= 32g
+SPARK_MASTER       ?= local[2]
+SPARK_DRIVER_MEM   ?= 2g
+SPARK_STREAM_MEM   ?= 2g
 SHUFFLE_PARTITIONS ?= 64
 WORKERS            ?= 4
 
@@ -72,12 +72,12 @@ aws-s3-ls:
 aws-audit:
 	$(CONTAINER_RT) run --rm $(USER_FLAGS) \
 		-v $(AWS_DIR):/tmp/.aws:ro \
-		$(AWS_IMG) ec2 describe-instances --region ap-southeast-2 --profile $(AWS_PROFILE) \
+		$(AWS_IMG) ec2 describe-instances --region $(AWS_REGION) --profile $(AWS_PROFILE) \
 		--filters Name=instance-state-name,Values=pending,running,stopping,stopped \
 		--query 'Reservations[].Instances[].[InstanceId,InstanceType,State.Name,Tags[?Key==`Project`].Value|[0]]' --output table
 	$(CONTAINER_RT) run --rm $(USER_FLAGS) \
 		-v $(AWS_DIR):/tmp/.aws:ro \
-		$(AWS_IMG) ec2 describe-volumes --region ap-southeast-2 --profile $(AWS_PROFILE) \
+		$(AWS_IMG) ec2 describe-volumes --region $(AWS_REGION) --profile $(AWS_PROFILE) \
 		--query 'Volumes[].[VolumeId,Size,State,VolumeType]' --output table
 
 tf-init:

@@ -13,5 +13,5 @@ FROM {database}.{table_prefix}gold_pageviews_daily
 WHERE language = %(language)s
   AND event_date >= toDate(%(start_date)s)
   AND event_date <= toDate(%(end_date)s)
-ORDER BY total_views DESC, daily_rank ASC, page_title ASC
-LIMIT %(top_k)s
+  AND daily_rank <= %(top_k)s
+ORDER BY event_date ASC, daily_rank ASC, page_title ASC

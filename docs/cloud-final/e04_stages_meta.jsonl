@@ -1,0 +1,3 @@
+{"stage":"low_250","target_rps":250,"events":35000,"producer_sec":144,"drain_sec":111}
+{"stage":"mid_800","target_rps":800,"events":110000,"producer_sec":141,"drain_sec":162}
+{"stage":"over_3000","target_rps":3000,"events":360000,"producer_sec":123,"drain_sec":455}

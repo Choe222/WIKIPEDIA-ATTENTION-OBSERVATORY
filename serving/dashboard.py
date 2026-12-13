@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import json
 import os
+from pathlib import Path
 from typing import Any
 
 import clickhouse_connect
@@ -14,17 +16,20 @@ try:
     from serving.migrations import (
         resolve_active_generation,
         resolve_active_stream_generation,
+        validate_identifier,
         validate_table_prefix,
     )
 except ImportError:
     from migrations import (  # type: ignore[no-redef]
         resolve_active_generation,
         resolve_active_stream_generation,
+        validate_identifier,
         validate_table_prefix,
     )
 
 SOURCE_MODE_BATCH = "Historical batch"
 SOURCE_MODE_STREAM = "Streaming replay"
+SOURCE_MODE_ARCHIVE = "Historical burst examples"
 
 CH_HOST = os.getenv("CH_HOST", "clickhouse")
 CH_PORT = int(os.getenv("CH_PORT", "8123"))
@@ -68,8 +73,9 @@ def _query_df(sql: str, parameters: dict | None = None) -> pd.DataFrame:
 
 
 def _qualified_table(table_prefix: str, short_name: str, database: str = CH_DB) -> str:
+    db = validate_identifier(database)
     prefix = validate_table_prefix(table_prefix)
-    return f"{database}.{prefix}{short_name}"
+    return f"{db}.{prefix}{short_name}"
 
 
 def classify_clickhouse_error(exc: Exception) -> str:
@@ -127,8 +133,10 @@ def _resolve_publication(
     """Resolve an active committed ClickHouse generation without masking backend errors."""
     now_utc = datetime.now(timezone.utc)
     own_client = client is None
-    ch_client = _new_client() if own_client else client
+    ch_client = client
     try:
+        if own_client:
+            ch_client = _new_client()
         gen = resolver_fn(ch_client, database=database)
         if gen is None:
             return PublicationState(
@@ -152,7 +160,7 @@ def _resolve_publication(
             table_prefix="",
             metadata={},
             error_kind=classify_clickhouse_error(exc),
-            error_message=str(exc),
+            error_message="Could not read the publication. Check ClickHouse connectivity and permissions.",
             fetched_at=now_utc,
         )
     finally:
@@ -326,7 +334,7 @@ def load_daily_summary(
             sum(mobile_views) AS mobile_views,
             sum(page_count) AS page_count
         FROM {tbl}
-        WHERE event_date BETWEEN dateSub(DAY, %(window_days)s, toDate(%(selected_date)s))
+        WHERE event_date BETWEEN dateSub(DAY, greatest(0, %(window_days)s - 1), toDate(%(selected_date)s))
                              AND toDate(%(selected_date)s)
         GROUP BY event_date, language
         ORDER BY event_date ASC, language ASC
@@ -630,7 +638,7 @@ def _render_streaming_replay_mode() -> None:
     banner = format_stream_freshness_banner(active_pub)
     st.info(
         f"**{banner['source_mode']}** — Historical replay data is provisional and never combined with "
-        "Historical batch totals. Attention bursts remain exclusively in **Historical batch** mode."
+        "Historical batch totals. See **Historical burst examples** for saved batch cases."
     )
     b1, b2, b3, b4, b5 = st.columns(5)
     b1.metric("Historical Event Time (UTC)", banner["event_time_range"])
@@ -700,6 +708,34 @@ def _render_streaming_replay_mode() -> None:
         st.plotly_chart(fig_top, use_container_width=True)
 
 
+def _render_historical_examples() -> None:
+    archive = json.loads(Path(__file__).with_name("historical_bursts.json").read_text(encoding="utf-8"))
+    st.header("Historical burst examples")
+    st.caption(f"Saved batch observations from {archive['run']} · {archive['generation']}")
+    st.info("These examples come from the original November pilot before the parser correction. "
+            "They are separate from the active publication and replay totals.")
+    lang = st.sidebar.selectbox("Language Edition", ["vi", "en"], key="archive_lang")
+    cases = archive[lang]
+    index = st.selectbox(
+        "Observation (UTC)", range(len(cases)),
+        format_func=lambda i: f"{cases[i]['event_hour']} · {cases[i]['page_title']}",
+    )
+    row = cases[index]
+    st.subheader(row["page_title"].replace("_", " "))
+    a, b, c = st.columns(3)
+    a.metric("Hourly views", f"{row['hourly_views']:,}")
+    b.metric("Prior mean (168h window)", f"{row['baseline_mean']:,.2f}")
+    c.metric("Smoothed growth", f"{row['growth_ratio']:,.2f}×")
+    st.write(
+        f"At this hour the burst was **{row['attention_type'].replace('_', ' ')}**. "
+        f"The episode had lasted **{row['burst_duration_hours']} h** so far. "
+        f"Observed episodes in the recurrence window: {row['episode_count']}."
+    )
+    st.caption(f"Smoothed z-score {row['z_score']:.2f}. Detection requires 24 observed prior hours, "
+               "at least 100 views, a z-score of 3 or higher and at least 2× growth. "
+               "The metric cannot identify the cause of a spike.")
+
+
 def main() -> None:
     st.set_page_config(page_title="Wikipedia Attention Observatory", layout="wide")
 
@@ -714,13 +750,16 @@ def main() -> None:
     selected_mode = (
         st.sidebar.radio(
             "Data Source Mode",
-            [SOURCE_MODE_BATCH, SOURCE_MODE_STREAM],
+            [SOURCE_MODE_BATCH, SOURCE_MODE_STREAM, SOURCE_MODE_ARCHIVE],
             index=0,
             help="Historical batch and Streaming replay are isolated publications and never combined.",
         )
         if hasattr(st.sidebar, "radio")
         else SOURCE_MODE_BATCH
     )
+    if selected_mode == SOURCE_MODE_ARCHIVE:
+        _render_historical_examples()
+        return
     if selected_mode == SOURCE_MODE_STREAM:
         _render_streaming_replay_mode()
         return

@@ -40,6 +40,10 @@ spec:
         - name: spark-worker
           image: wiki-obs-spark:0.1
           imagePullPolicy: Never
+          envFrom:
+            - secretRef:
+                name: wiki-obs-s3-creds
+                optional: true
           env:
             - name: SPARK_MASTER_HOST
               valueFrom:
@@ -55,9 +59,9 @@ spec:
                 fieldRef:
                   fieldPath: status.hostIP
             - name: SPARK_WORKER_CORES
-              value: "2"
+              value: "4"
             - name: SPARK_WORKER_MEMORY
-              value: "4500m"
+              value: "11g"
             - name: SPARK_WORKER_DIR
               value: "/tmp/spark-work"
             - name: SPARK_LOCAL_DIRS
@@ -94,8 +98,8 @@ spec:
               cpu: "1000m"
               memory: "2048Mi"
             limits:
-              cpu: "2000m"
-              memory: "5200Mi"
+              cpu: "5000m"
+              memory: "12288Mi"
       volumes:
         - name: spark-work
           emptyDir: {}

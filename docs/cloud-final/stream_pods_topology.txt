@@ -1,0 +1,6 @@
+NAME                            READY   STATUS    RESTARTS   AGE     IP           NODE            NOMINATED NODE   READINESS GATES
+kafka-565866645b-9svl2          1/1     Running   0          18s     vpc-node-ctrl   wiki-obs-ctrl   <none>           <none>
+spark-master-6dfdb5cd5b-ckg5p   1/1     Running   0          5h10m   vpc-node-ctrl   wiki-obs-ctrl   <none>           <none>
+spark-worker-0                  1/1     Running   0          5h10m   vpc-node-w1   wiki-obs-w1     <none>           <none>
+spark-worker-1                  1/1     Running   0          64m     vpc-node-w3   wiki-obs-w3     <none>           <none>
+spark-worker-2                  1/1     Running   0          58m     vpc-node-w2   wiki-obs-w2     <none>           <none>

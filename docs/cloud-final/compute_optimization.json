@@ -1,0 +1,151 @@
+{
+  "table": "lakehouse.silver.pageviews_hourly",
+  "start_ts": "2026-11-01 00:00:00",
+  "end_ts": "2026-11-04 00:00:00",
+  "runs": 3,
+  "partitions_tested": [
+    16,
+    64,
+    200
+  ],
+  "all_checksums_match": true,
+  "baseline_sha256": "ec0cadf7832a07855b66f29e194b3a3b9fdb42a84b761cfb4c054b0983605a54",
+  "baseline_row_count": 300,
+  "fastest_config": "aqe_on_p16",
+  "slowest_config": "aqe_on_p200",
+  "max_speedup": 1.117,
+  "configs": [
+    {
+      "config_id": "aqe_off_p16",
+      "aqe_enabled": false,
+      "shuffle_partitions": 16,
+      "runs": 3,
+      "samples_ms": [
+        81958.718,
+        80902.88,
+        87333.134
+      ],
+      "median_ms": 81958.718,
+      "min_ms": 80902.88,
+      "max_ms": 87333.134,
+      "stdev_ms": 2815.578,
+      "row_count": 300,
+      "result_sha256": "ec0cadf7832a07855b66f29e194b3a3b9fdb42a84b761cfb4c054b0983605a54",
+      "matches_baseline": true,
+      "plan_has_exchange": true,
+      "plan_has_adaptive": false,
+      "plan_has_aqe_shuffle": false,
+      "explain_snippet": "== Physical Plan ==\n* Sort (24)\n+- Exchange (23)\n   +- * Project (22)\n      +- * Filter (21)\n         +- Window (20)\n            +- WindowGroupLimit (19)\n               +- * Sort (18)\n                  +- * Project (17)\n                     +- * SortMergeJoin Inner (16)\n                        :- * Sort (9)\n                        :  +- Exchange (8)\n                        :     +- * HashAggregate (7)\n                        :        +- Exchange (6)\n                        :           +- * HashAggregate (5)\n                        :              +- * Project (4)\n                        :                 +- * Filter (3)\n                        :                    +- * ColumnarToRow (2)\n                        :                       +- BatchScan lakehouse.silver.pageviews_hourly (1)\n                        +- * Sort (15)\n                           +- * HashAggregate (14)\n                              +- Exchange (13)\n                                 +- * HashAggregate (12)\n                                    +- * HashAggregate (11)\n                                       +- ReusedExchange (10)\n\n\n(1) BatchScan lakehouse.silver.pageviews_hourly\nOutput [4]: [event_hour#38, language#39, page_title#41, view_count#42L]\nlakehouse.silver.pageviews_hourly (branch=null) [filters=event_hour IS NOT NULL, event_hour >= 1793491200000000, event_hour < 1793750400000000, language IS NOT NULL, groupedBy=]\n\n(2) ColumnarToRow [codegen id : 1]\nInput [4]: [event_hour#38, language#39, page_title#41, view_count#42L]\n\n(3) Filter [codegen id : 1]\nInput [4]: [event_hour#38, language#39, page_title#41, view_count#42L]\nCondition : isnotnull(cast(event_hour#38 as date))\n\n(4) Project [codegen id : 1]\nOutput [4]: [language#39, page_title#41, view_count#42L, cast(event_hour#38 as date) AS _groupingexpression#37]\nInput [4]: [event_hour#38, language#39, page_title#41, view_count#42L]\n\n(5) HashAggregate [codegen id : 1]\nInput [4]: [language#39, page_title#41, view_count#42L, _groupingexpression#37]\nKeys [3]: [_groupingexpression#37, language#39, page_title#41]\nFunctions [1]: [partial_sum(view_count#42L)]\nAggregate Attributes [1]: [sum#54L]\nResults [4]: [_groupingexpression#37, language#39, page_title#41, sum#55L]\n\n(6) Exchange\nInput [4]: [_groupingexpression#37, language#39, page_title#41, sum#55L]\nArguments: hashpartitioning(_groupingexpression#37, language#39, page_title#41, 16), ENSURE_REQUIREMENTS, [plan_id=134]\n\n(7) HashAggregate [codegen id : 2]\nInput [4]: [_groupingexpression#37, language#39, page_title#41, sum#55L]\nKeys [3]: [_groupingexpression#37, language#39, page_title#41]\nFunctions [1]: [sum(view_count#42L)]\nAggregate Attributes [1]: [sum(view_count#42L)#17L]\nResults [4]: [_groupingexpression#37 AS event_date#24, language#39, page_title#41, sum(view_count#42L)#17L AS page_views#27L]\n\n(8) Exchange\nInput [4]: [event_date#24, language#39, page_title#41, page_views#27L]\nArguments: hashpartitioning(event_date#24, language#39, 16), ENSURE_REQUIREMENTS, [plan_id=138]\n\n(9) Sort"
+    },
+    {
+      "config_id": "aqe_off_p64",
+      "aqe_enabled": false,
+      "shuffle_partitions": 64,
+      "runs": 3,
+      "samples_ms": [
+        86345.712,
+        83687.294,
+        94999.475
+      ],
+      "median_ms": 86345.712,
+      "min_ms": 83687.294,
+      "max_ms": 94999.475,
+      "stdev_ms": 4829.541,
+      "row_count": 300,
+      "result_sha256": "ec0cadf7832a07855b66f29e194b3a3b9fdb42a84b761cfb4c054b0983605a54",
+      "matches_baseline": true,
+      "plan_has_exchange": true,
+      "plan_has_adaptive": false,
+      "plan_has_aqe_shuffle": false,
+      "explain_snippet": "== Physical Plan ==\n* Sort (24)\n+- Exchange (23)\n   +- * Project (22)\n      +- * Filter (21)\n         +- Window (20)\n            +- WindowGroupLimit (19)\n               +- * Sort (18)\n                  +- * Project (17)\n                     +- * SortMergeJoin Inner (16)\n                        :- * Sort (9)\n                        :  +- Exchange (8)\n                        :     +- * HashAggregate (7)\n                        :        +- Exchange (6)\n                        :           +- * HashAggregate (5)\n                        :              +- * Project (4)\n                        :                 +- * Filter (3)\n                        :                    +- * ColumnarToRow (2)\n                        :                       +- BatchScan lakehouse.silver.pageviews_hourly (1)\n                        +- * Sort (15)\n                           +- * HashAggregate (14)\n                              +- Exchange (13)\n                                 +- * HashAggregate (12)\n                                    +- * HashAggregate (11)\n                                       +- ReusedExchange (10)\n\n\n(1) BatchScan lakehouse.silver.pageviews_hourly\nOutput [4]: [event_hour#391, language#392, page_title#394, view_count#395L]\nlakehouse.silver.pageviews_hourly (branch=null) [filters=event_hour IS NOT NULL, event_hour >= 1793491200000000, event_hour < 1793750400000000, language IS NOT NULL, groupedBy=]\n\n(2) ColumnarToRow [codegen id : 1]\nInput [4]: [event_hour#391, language#392, page_title#394, view_count#395L]\n\n(3) Filter [codegen id : 1]\nInput [4]: [event_hour#391, language#392, page_title#394, view_count#395L]\nCondition : isnotnull(cast(event_hour#391 as date))\n\n(4) Project [codegen id : 1]\nOutput [4]: [language#392, page_title#394, view_count#395L, cast(event_hour#391 as date) AS _groupingexpression#390]\nInput [4]: [event_hour#391, language#392, page_title#394, view_count#395L]\n\n(5) HashAggregate [codegen id : 1]\nInput [4]: [language#392, page_title#394, view_count#395L, _groupingexpression#390]\nKeys [3]: [_groupingexpression#390, language#392, page_title#394]\nFunctions [1]: [partial_sum(view_count#395L)]\nAggregate Attributes [1]: [sum#407L]\nResults [4]: [_groupingexpression#390, language#392, page_title#394, sum#408L]\n\n(6) Exchange\nInput [4]: [_groupingexpression#390, language#392, page_title#394, sum#408L]\nArguments: hashpartitioning(_groupingexpression#390, language#392, page_title#394, 64), ENSURE_REQUIREMENTS, [plan_id=1455]\n\n(7) HashAggregate [codegen id : 2]\nInput [4]: [_groupingexpression#390, language#392, page_title#394, sum#408L]\nKeys [3]: [_groupingexpression#390, language#392, page_title#394]\nFunctions [1]: [sum(view_count#395L)]\nAggregate Attributes [1]: [sum(view_count#395L)#370L]\nResults [4]: [_groupingexpression#390 AS event_date#377, language#392, page_title#394, sum(view_count#395L)#370L AS page_views#380L]\n\n(8) Exchange\nInput [4]: [event_date#377, language#392, page_title#394, page_views#380L]\nArguments: hashpartitioning(event_date#37"
+    },
+    {
+      "config_id": "aqe_off_p200",
+      "aqe_enabled": false,
+      "shuffle_partitions": 200,
+      "runs": 3,
+      "samples_ms": [
+        81817.715,
+        84446.466,
+        78410.874
+      ],
+      "median_ms": 81817.715,
+      "min_ms": 78410.874,
+      "max_ms": 84446.466,
+      "stdev_ms": 2470.836,
+      "row_count": 300,
+      "result_sha256": "ec0cadf7832a07855b66f29e194b3a3b9fdb42a84b761cfb4c054b0983605a54",
+      "matches_baseline": true,
+      "plan_has_exchange": true,
+      "plan_has_adaptive": false,
+      "plan_has_aqe_shuffle": false,
+      "explain_snippet": "== Physical Plan ==\n* Sort (24)\n+- Exchange (23)\n   +- * Project (22)\n      +- * Filter (21)\n         +- Window (20)\n            +- WindowGroupLimit (19)\n               +- * Sort (18)\n                  +- * Project (17)\n                     +- * SortMergeJoin Inner (16)\n                        :- * Sort (9)\n                        :  +- Exchange (8)\n                        :     +- * HashAggregate (7)\n                        :        +- Exchange (6)\n                        :           +- * HashAggregate (5)\n                        :              +- * Project (4)\n                        :                 +- * Filter (3)\n                        :                    +- * ColumnarToRow (2)\n                        :                       +- BatchScan lakehouse.silver.pageviews_hourly (1)\n                        +- * Sort (15)\n                           +- * HashAggregate (14)\n                              +- Exchange (13)\n                                 +- * HashAggregate (12)\n                                    +- * HashAggregate (11)\n                                       +- ReusedExchange (10)\n\n\n(1) BatchScan lakehouse.silver.pageviews_hourly\nOutput [4]: [event_hour#744, language#745, page_title#747, view_count#748L]\nlakehouse.silver.pageviews_hourly (branch=null) [filters=event_hour IS NOT NULL, event_hour >= 1793491200000000, event_hour < 1793750400000000, language IS NOT NULL, groupedBy=]\n\n(2) ColumnarToRow [codegen id : 1]\nInput [4]: [event_hour#744, language#745, page_title#747, view_count#748L]\n\n(3) Filter [codegen id : 1]\nInput [4]: [event_hour#744, language#745, page_title#747, view_count#748L]\nCondition : isnotnull(cast(event_hour#744 as date))\n\n(4) Project [codegen id : 1]\nOutput [4]: [language#745, page_title#747, view_count#748L, cast(event_hour#744 as date) AS _groupingexpression#743]\nInput [4]: [event_hour#744, language#745, page_title#747, view_count#748L]\n\n(5) HashAggregate [codegen id : 1]\nInput [4]: [language#745, page_title#747, view_count#748L, _groupingexpression#743]\nKeys [3]: [_groupingexpression#743, language#745, page_title#747]\nFunctions [1]: [partial_sum(view_count#748L)]\nAggregate Attributes [1]: [sum#760L]\nResults [4]: [_groupingexpression#743, language#745, page_title#747, sum#761L]\n\n(6) Exchange\nInput [4]: [_groupingexpression#743, language#745, page_title#747, sum#761L]\nArguments: hashpartitioning(_groupingexpression#743, language#745, page_title#747, 200), ENSURE_REQUIREMENTS, [plan_id=2776]\n\n(7) HashAggregate [codegen id : 2]\nInput [4]: [_groupingexpression#743, language#745, page_title#747, sum#761L]\nKeys [3]: [_groupingexpression#743, language#745, page_title#747]\nFunctions [1]: [sum(view_count#748L)]\nAggregate Attributes [1]: [sum(view_count#748L)#723L]\nResults [4]: [_groupingexpression#743 AS event_date#730, language#745, page_title#747, sum(view_count#748L)#723L AS page_views#733L]\n\n(8) Exchange\nInput [4]: [event_date#730, language#745, page_title#747, page_views#733L]\nArguments: hashpartitioning(event_date#7"
+    },
+    {
+      "config_id": "aqe_on_p16",
+      "aqe_enabled": true,
+      "shuffle_partitions": 16,
+      "runs": 3,
+      "samples_ms": [
+        80874.927,
+        77985.025,
+        78261.851
+      ],
+      "median_ms": 78261.851,
+      "min_ms": 77985.025,
+      "max_ms": 80874.927,
+      "stdev_ms": 1301.979,
+      "row_count": 300,
+      "result_sha256": "ec0cadf7832a07855b66f29e194b3a3b9fdb42a84b761cfb4c054b0983605a54",
+      "matches_baseline": true,
+      "plan_has_exchange": true,
+      "plan_has_adaptive": true,
+      "plan_has_aqe_shuffle": false,
+      "explain_snippet": "== Physical Plan ==\nAdaptiveSparkPlan (28)\n+- Sort (27)\n   +- Exchange (26)\n      +- Project (25)\n         +- Filter (24)\n            +- Window (23)\n               +- WindowGroupLimit (22)\n                  +- Sort (21)\n                     +- Project (20)\n                        +- SortMergeJoin Inner (19)\n                           :- Sort (8)\n                           :  +- Exchange (7)\n                           :     +- HashAggregate (6)\n                           :        +- Exchange (5)\n                           :           +- HashAggregate (4)\n                           :              +- Project (3)\n                           :                 +- Filter (2)\n                           :                    +- BatchScan lakehouse.silver.pageviews_hourly (1)\n                           +- Sort (18)\n                              +- HashAggregate (17)\n                                 +- Exchange (16)\n                                    +- HashAggregate (15)\n                                       +- HashAggregate (14)\n                                          +- Exchange (13)\n                                             +- HashAggregate (12)\n                                                +- Project (11)\n                                                   +- Filter (10)\n                                                      +- BatchScan lakehouse.silver.pageviews_hourly (9)\n\n\n(1) BatchScan lakehouse.silver.pageviews_hourly\nOutput [4]: [event_hour#1097, language#1098, page_title#1100, view_count#1101L]\nlakehouse.silver.pageviews_hourly (branch=null) [filters=event_hour IS NOT NULL, event_hour >= 1793491200000000, event_hour < 1793750400000000, language IS NOT NULL, groupedBy=]\n\n(2) Filter\nInput [4]: [event_hour#1097, language#1098, page_title#1100, view_count#1101L]\nCondition : isnotnull(cast(event_hour#1097 as date))\n\n(3) Project\nOutput [4]: [language#1098, page_title#1100, view_count#1101L, cast(event_hour#1097 as date) AS _groupingexpression#1096]\nInput [4]: [event_hour#1097, language#1098, page_title#1100, view_count#1101L]\n\n(4) HashAggregate\nInput [4]: [language#1098, page_title#1100, view_count#1101L, _groupingexpression#1096]\nKeys [3]: [_groupingexpression#1096, language#1098, page_title#1100]\nFunctions [1]: [partial_sum(view_count#1101L)]\nAggregate Attributes [1]: [sum#1113L]\nResults [4]: [_groupingexpression#1096, language#1098, page_title#1100, sum#1114L]\n\n(5) Exchange\nInput [4]: [_groupingexpression#1096, language#1098, page_title#1100, sum#1114L]\nArguments: hashpartitioning(_groupingexpression#1096, language#1098, page_title#1100, 16), ENSURE_REQUIREMENTS, [plan_id=4034]\n\n(6) HashAggregate\nInput [4]: [_groupingexpression#1096, language#1098, page_title#1100, sum#1114L]\nKeys [3]: [_groupingexpression#1096, language#1098, page_title#1100]\nFunctions [1]: [sum(view_count#1101L)]\nAggregate Attributes [1]: [sum(view_count#1101L)#1076L]\nResults [4]: [_groupingexpression#1096 AS event_date#1083, language#1098, page_title#1100, sum(view_count#1"
+    },
+    {
+      "config_id": "aqe_on_p64",
+      "aqe_enabled": true,
+      "shuffle_partitions": 64,
+      "runs": 3,
+      "samples_ms": [
+        81941.305,
+        86111.047,
+        84366.559
+      ],
+      "median_ms": 84366.559,
+      "min_ms": 81941.305,
+      "max_ms": 86111.047,
+      "stdev_ms": 1709.836,
+      "row_count": 300,
+      "result_sha256": "ec0cadf7832a07855b66f29e194b3a3b9fdb42a84b761cfb4c054b0983605a54",
+      "matches_baseline": true,
+      "plan_has_exchange": true,
+      "plan_has_adaptive": true,
+      "plan_has_aqe_shuffle": false,
+      "explain_snippet": "== Physical Plan ==\nAdaptiveSparkPlan (28)\n+- Sort (27)\n   +- Exchange (26)\n      +- Project (25)\n         +- Filter (24)\n            +- Window (23)\n               +- WindowGroupLimit (22)\n                  +- Sort (21)\n                     +- Project (20)\n                        +- SortMergeJoin Inner (19)\n                           :- Sort (8)\n                           :  +- Exchange (7)\n                           :     +- HashAggregate (6)\n                           :        +- Exchange (5)\n                           :           +- HashAggregate (4)\n                           :              +- Project (3)\n                           :                 +- Filter (2)\n                           :                    +- BatchScan lakehouse.silver.pageviews_hourly (1)\n                           +- Sort (18)\n                              +- HashAggregate (17)\n                                 +- Exchange (16)\n                                    +- HashAggregate (15)\n                                       +- HashAggregate (14)\n                                          +- Exchange (13)\n                                             +- HashAggregate (12)\n                                                +- Project (11)\n                                                   +- Filter (10)\n                                                      +- BatchScan lakehouse.silver.pageviews_hourly (9)\n\n\n(1) BatchScan lakehouse.silver.pageviews_hourly\nOutput [4]: [event_hour#1457, language#1458, page_title#1460, view_count#1461L]\nlakehouse.silver.pageviews_hourly (branch=null) [filters=event_hour IS NOT NULL, event_hour >= 1793491200000000, event_hour < 1793750400000000, language IS NOT NULL, groupedBy=]\n\n(2) Filter\nInput [4]: [event_hour#1457, language#1458, page_title#1460, view_count#1461L]\nCondition : isnotnull(cast(event_hour#1457 as date))\n\n(3) Project\nOutput [4]: [language#1458, page_title#1460, view_count#1461L, cast(event_hour#1457 as date) AS _groupingexpression#1456]\nInput [4]: [event_hour#1457, language#1458, page_title#1460, view_count#1461L]\n\n(4) HashAggregate\nInput [4]: [language#1458, page_title#1460, view_count#1461L, _groupingexpression#1456]\nKeys [3]: [_groupingexpression#1456, language#1458, page_title#1460]\nFunctions [1]: [partial_sum(view_count#1461L)]\nAggregate Attributes [1]: [sum#1473L]\nResults [4]: [_groupingexpression#1456, language#1458, page_title#1460, sum#1474L]\n\n(5) Exchange\nInput [4]: [_groupingexpression#1456, language#1458, page_title#1460, sum#1474L]\nArguments: hashpartitioning(_groupingexpression#1456, language#1458, page_title#1460, 64), ENSURE_REQUIREMENTS, [plan_id=6724]\n\n(6) HashAggregate\nInput [4]: [_groupingexpression#1456, language#1458, page_title#1460, sum#1474L]\nKeys [3]: [_groupingexpression#1456, language#1458, page_title#1460]\nFunctions [1]: [sum(view_count#1461L)]\nAggregate Attributes [1]: [sum(view_count#1461L)#1436L]\nResults [4]: [_groupingexpression#1456 AS event_date#1443, language#1458, page_title#1460, sum(view_count#1"
+    },
+    {
+      "config_id": "aqe_on_p200",
+      "aqe_enabled": true,
+      "shuffle_partitions": 200,
+      "runs": 3,
+      "samples_ms": [
+        82766.69,
+        87389.079,
+        91110.972
+      ],
+      "median_ms": 87389.079,
+      "min_ms": 82766.69,
+      "max_ms": 91110.972,
+      "stdev_ms": 3413.145,
+      "row_count": 300,
+      "result_sha256": "ec0cadf7832a07855b66f29e194b3a3b9fdb42a84b761cfb4c054b0983605a54",
+      "matches_baseline": true,
+      "plan_has_exchange": true,
+      "plan_has_adaptive": true,
+      "plan_has_aqe_shuffle": false,
+      "explain_snippet": "== Physical Plan ==\nAdaptiveSparkPlan (28)\n+- Sort (27)\n   +- Exchange (26)\n      +- Project (25)\n         +- Filter (24)\n            +- Window (23)\n               +- WindowGroupLimit (22)\n                  +- Sort (21)\n                     +- Project (20)\n                        +- SortMergeJoin Inner (19)\n                           :- Sort (8)\n                           :  +- Exchange (7)\n                           :     +- HashAggregate (6)\n                           :        +- Exchange (5)\n                           :           +- HashAggregate (4)\n                           :              +- Project (3)\n                           :                 +- Filter (2)\n                           :                    +- BatchScan lakehouse.silver.pageviews_hourly (1)\n                           +- Sort (18)\n                              +- HashAggregate (17)\n                                 +- Exchange (16)\n                                    +- HashAggregate (15)\n                                       +- HashAggregate (14)\n                                          +- Exchange (13)\n                                             +- HashAggregate (12)\n                                                +- Project (11)\n                                                   +- Filter (10)\n                                                      +- BatchScan lakehouse.silver.pageviews_hourly (9)\n\n\n(1) BatchScan lakehouse.silver.pageviews_hourly\nOutput [4]: [event_hour#1817, language#1818, page_title#1820, view_count#1821L]\nlakehouse.silver.pageviews_hourly (branch=null) [filters=event_hour IS NOT NULL, event_hour >= 1793491200000000, event_hour < 1793750400000000, language IS NOT NULL, groupedBy=]\n\n(2) Filter\nInput [4]: [event_hour#1817, language#1818, page_title#1820, view_count#1821L]\nCondition : isnotnull(cast(event_hour#1817 as date))\n\n(3) Project\nOutput [4]: [language#1818, page_title#1820, view_count#1821L, cast(event_hour#1817 as date) AS _groupingexpression#1816]\nInput [4]: [event_hour#1817, language#1818, page_title#1820, view_count#1821L]\n\n(4) HashAggregate\nInput [4]: [language#1818, page_title#1820, view_count#1821L, _groupingexpression#1816]\nKeys [3]: [_groupingexpression#1816, language#1818, page_title#1820]\nFunctions [1]: [partial_sum(view_count#1821L)]\nAggregate Attributes [1]: [sum#1833L]\nResults [4]: [_groupingexpression#1816, language#1818, page_title#1820, sum#1834L]\n\n(5) Exchange\nInput [4]: [_groupingexpression#1816, language#1818, page_title#1820, sum#1834L]\nArguments: hashpartitioning(_groupingexpression#1816, language#1818, page_title#1820, 200), ENSURE_REQUIREMENTS, [plan_id=9356]\n\n(6) HashAggregate\nInput [4]: [_groupingexpression#1816, language#1818, page_title#1820, sum#1834L]\nKeys [3]: [_groupingexpression#1816, language#1818, page_title#1820]\nFunctions [1]: [sum(view_count#1821L)]\nAggregate Attributes [1]: [sum(view_count#1821L)#1796L]\nResults [4]: [_groupingexpression#1816 AS event_date#1803, language#1818, page_title#1820, sum(view_count#"
+    }
+  ]
+}

@@ -60,7 +60,7 @@ spec:
             - name: KAFKA_AUTO_CREATE_TOPICS_ENABLE
               value: "true"
             - name: KAFKA_HEAP_OPTS
-              value: "-Xmx768m -Xms512m"
+              value: "-Xmx1536m -Xms1024m"
           ports:
             - containerPort: 9092
               name: plaintext
@@ -77,5 +77,5 @@ spec:
               cpu: "250m"
               memory: "768Mi"
             limits:
-              cpu: "1000m"
-              memory: "1280Mi"
+              cpu: "2000m"
+              memory: "2560Mi"

@@ -1,0 +1,178 @@
+Deploy
+
+Data Source Mode
+
+Historical batch
+
+Streaming replay
+
+Historical burst examples
+
+Filters
+
+UTC Date
+
+2026-11-01
+
+Language Edition
+
+vi
+
+Top N Pages
+
+20
+5
+50
+
+Trend Window (Days)
+
+30
+Wikipedia Attention Observatory
+
+Refresh Data
+
+Data Cutoff (UTC)
+
+2026-11-01T23:00:00Z
+
+Published At (UTC)
+
+2026-12-12 10:23:47 UTC
+
+Coverage / Status
+
+24/24h (FINAL)
+
+UI Refreshed At (UTC)
+
+2026-12-12 10:25:29 UTC
+
+Generation ID
+
+gen-20261212T102347Z-0ddf7c
+
+Run ID: gold-local-20261212T101145Z | Coverage state: complete | Publication state: FINAL
+
+1. Cross-Language Traffic Overview
+
+EN Views (2026-11-01)
+
+186,932,954
+Mobile: 74.4% | Pages: 5,748,300
+
+VI Views (2026-11-01)
+
+1,061,478
+Mobile: 74.4% | Pages: 133,768
+1b. Hourly Traffic Pattern (2026-11-01)
+00:00Nov 1, 2026
+03:00
+06:00
+09:00
+12:00
+15:00
+18:00
+21:00
+00:00Nov 2, 2026
+0
+2M
+4M
+6M
+8M
+10M
+language
+en
+vi
+Hourly Pageviews by Language (2026-11-01 UTC)
+event_hour
+total_views
+2. Top 20 Pages (VI — 2026-11-01)
+0
+5k
+10k
+15k
+20k
+Bestie
+"Tháng_11_\"Chay_Tịnh\""
+Halloween
+Phạm_Khánh_Phong_Lan
+2_ngày_1_đêm_(chương_trình_truyền_hình_Việt_Nam)
+Đài_Truyền_hình_Việt_Nam
+Chung_kết_năm_Đường_lên_đỉnh_Olympia
+Kiểu_chào_Quốc_xã
+Các_trận_đấu_trong_Đường_lên_đỉnh_Olympia_năm_thứ_26
+Tình_dục_với_động_vật
+Top Pages by Daily Views
+total_views
+page_title
+3. Long-Tail Distribution (VI — 2026-11-01)
+1-9
+10-99
+100-999
+1k-10k
+10k+
+2
+5
+10
+2
+5
+100
+2
+5
+1000
+2
+5
+10k
+2
+5
+100k
+2
+Page Count by Daily View Bucket (Log Scale)
+view_bucket
+page_count
+1-9
+10-99
+100-999
+1k-10k
+10k+
+0
+10
+20
+30
+40
+Total View Share (%) by Daily View Bucket
+view_bucket
+view_share_pct
+3b. Top 20 Pages by Hour (VI — 2026-11-01)
+
+UTC Hour
+
+2026-11-01 00:00:00
+0
+50
+100
+150
+200
+250
+300
+350
+400
+450
+Lê_Quang_Đạo_(sinh_năm_1971)
+Giao_phối_ở_động_vật
+Quân_A.P
+Liếm_âm_hộ
+Thừa_Lỗi
+Viper_(game_thủ)
+Lê_Quân
+Việt_Nam
+Đào_Hồng_Lan
+Trang_Chính
+Top Pages at 2026-11-01 00:00:00 UTC
+hourly_views
+page_title
+4. Attention Bursts & Classification (VI — 2026-11-01)
+
+No bursts detected under thresholds (does not imply zero traffic).
+
+Metric Definitions & Scope

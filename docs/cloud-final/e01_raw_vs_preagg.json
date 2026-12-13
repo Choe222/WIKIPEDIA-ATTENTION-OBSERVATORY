@@ -1,0 +1,65 @@
+{
+  "target_date": "2026-11-01",
+  "language": "en",
+  "database": "wiki_obs",
+  "generation_id": "gen-20261213T083550Z-8410b0",
+  "table_prefix": "pub_g_20261213T083550_8410b0_",
+  "mode": "all",
+  "raw_vs_preagg": [
+    {
+      "query": "Q1_top20_pages",
+      "equivalence": "PASS",
+      "raw_cold_ms": 163907.663,
+      "raw_warm_ms": 165925.204,
+      "ch_cold_ms": 29.666,
+      "ch_warm_ms": 13.339,
+      "warm_speedup": 12438.794,
+      "passed": true
+    },
+    {
+      "query": "Q2_daily_traffic_summary",
+      "equivalence": "PASS",
+      "raw_cold_ms": 176967.492,
+      "raw_warm_ms": 176652.079,
+      "ch_cold_ms": 11.01,
+      "ch_warm_ms": 5.385,
+      "warm_speedup": 32805.056,
+      "passed": true
+    },
+    {
+      "query": "Q3_long_tail_buckets",
+      "equivalence": "PASS",
+      "raw_cold_ms": 148503.709,
+      "raw_warm_ms": 154502.759,
+      "ch_cold_ms": 49.159,
+      "ch_warm_ms": 40.649,
+      "warm_speedup": 3800.865,
+      "passed": true
+    }
+  ],
+  "same_engine": {
+    "target_date": "2026-11-01",
+    "iterations": 5,
+    "rows_match": true,
+    "row_count": 2,
+    "detail_median_ms": 44.326,
+    "preagg_median_ms": 5.051,
+    "detail_mean_ms": 48.599,
+    "preagg_mean_ms": 14.763,
+    "detail_read_rows": 5882068,
+    "detail_read_bytes": 158815836,
+    "preagg_read_rows": 2,
+    "preagg_read_bytes": 70,
+    "build_refresh_seconds": null,
+    "speedup": 8.775,
+    "storage_stats": {
+      "detail_table": "pub_g_20261213T083550_8410b0_gold_pageviews_daily",
+      "preagg_table": "pub_g_20261213T083550_8410b0_daily_traffic_summary",
+      "detail_rows": 198983882,
+      "detail_bytes": 4845497031,
+      "preagg_rows": 60,
+      "preagg_bytes": 22800,
+      "storage_overhead_ratio": 5e-06
+    }
+  }
+}

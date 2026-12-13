@@ -1,0 +1,33 @@
+Row 1:
+──────
+run_id:             k3s-linode-20261213T021810Z-gold-full
+generation_id:      gen-20261213T083550Z-8410b0
+table_prefix:       pub_g_20261213T083550_8410b0_
+published_at:       2026-12-13 08:35:50.186
+start_date:         2026-11-01
+end_date:           2026-11-30
+cutoff_hour:        2026-11-30T23:00:00Z
+publication_status: final
+coverage_status:    complete
+expected_hours:     720
+available_hours:    720
+manifest_uri:       /evidence/gold_publication_manifest.json
+status:             COMMITTED
+snapshots_json:     {"attention_bursts": 3168080773481894369, "hourly_traffic_summary": 3324198232899120864, "pageviews_daily": 8427015957958753584, "pageviews_hourly_top": 1596499363782658600}
+
+Row 2:
+──────
+run_id:             k3s-linode-20261213T021810Z-gold-full
+generation_id:      gen-20261213T082917Z-50dedf
+table_prefix:       pub_g_20261213T082917_50dedf_
+published_at:       2026-12-13 08:29:17.975
+start_date:         2026-11-01
+end_date:           2026-11-30
+cutoff_hour:        2026-11-30T23:00:00Z
+publication_status: final
+coverage_status:    complete
+expected_hours:     720
+available_hours:    720
+manifest_uri:       /evidence/gold_publication_manifest.json
+status:             COMMITTED
+snapshots_json:     {"attention_bursts": 3168080773481894369, "hourly_traffic_summary": 3324198232899120864, "pageviews_daily": 8427015957958753584, "pageviews_hourly_top": 1596499363782658600}

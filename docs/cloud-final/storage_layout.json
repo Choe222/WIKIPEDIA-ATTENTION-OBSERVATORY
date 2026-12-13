@@ -1,0 +1,57 @@
+{
+  "start_date": "2026-11-01",
+  "end_date": "2026-11-03",
+  "runs": 3,
+  "catalog_type": "hadoop",
+  "q1_vi_speedup": 0.894,
+  "layouts": [
+    {
+      "label": "day_lang",
+      "table": "lakehouse.silver.layout_day_lang",
+      "file_count": 13,
+      "total_bytes": 1239057721,
+      "total_mib": 1181.657525062561,
+      "vi_pruned_files": 3,
+      "vi_pruned_bytes": 14825784,
+      "vi_pruned_mib": 14.138969421386719,
+      "pruned_bytes_saved_pct": 98.8,
+      "q1_vi_ms": 5861.962,
+      "q1_vi_samples_ms": [
+        8790.119,
+        3642.524,
+        5861.962
+      ],
+      "q2_full_ms": 2602.42,
+      "q2_full_samples_ms": [
+        2820.142,
+        2602.42,
+        2281.422
+      ],
+      "write_seconds": 237.0
+    },
+    {
+      "label": "day_only",
+      "table": "lakehouse.silver.layout_day_only",
+      "file_count": 11,
+      "total_bytes": 1242605989,
+      "total_mib": 1185.0414171218872,
+      "vi_pruned_files": 11,
+      "vi_pruned_bytes": 1242605989,
+      "vi_pruned_mib": 1185.0414171218872,
+      "pruned_bytes_saved_pct": 0.0,
+      "q1_vi_ms": 5242.73,
+      "q1_vi_samples_ms": [
+        5567.039,
+        5185.584,
+        5242.73
+      ],
+      "q2_full_ms": 3082.144,
+      "q2_full_samples_ms": [
+        3263.292,
+        3082.144,
+        2875.583
+      ],
+      "write_seconds": 239.0
+    }
+  ]
+}
