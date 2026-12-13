@@ -157,6 +157,45 @@ def read_pinned_manifest_snapshots(
     return _extract_manifest_snapshots(json.loads(raw))
 
 
+def _list_stream_latest_manifests(
+    spark: SparkSession | None,
+    warehouse_root: str,
+    stream_root_uri: str,
+    fs_lister: Callable[[str], list[str]] | None = None,
+) -> list[str]:
+    if fs_lister is not None:
+        uris: list[str] = []
+        for entry in fs_lister(stream_root_uri):
+            norm = entry.rstrip("/")
+            uris.append(norm if norm.endswith(".json") else f"{norm}/latest.json")
+        return sorted(uris)
+
+    if "://" not in warehouse_root or spark is None:
+        d = Path(stream_root_uri)
+        if not d.is_dir():
+            return []
+        uris = []
+        for child in sorted(d.iterdir()):
+            latest = child / "latest.json"
+            if child.is_dir() and latest.is_file():
+                uris.append(str(latest))
+        return uris
+
+    jvm = spark._jvm
+    hconf = spark._jsc.hadoopConfiguration()
+    root_path = jvm.org.apache.hadoop.fs.Path(stream_root_uri)
+    fs = root_path.getFileSystem(hconf)
+    if not fs.exists(root_path):
+        return []
+    uris = []
+    for status in fs.listStatus(root_path):
+        if status.isDirectory():
+            latest_path = jvm.org.apache.hadoop.fs.Path(status.getPath(), "latest.json")
+            if fs.exists(latest_path):
+                uris.append(str(latest_path.toString()))
+    return sorted(uris)
+
+
 def collect_protected_snapshots(
     spark: SparkSession | None,
     warehouse_root: str,
@@ -166,14 +205,16 @@ def collect_protected_snapshots(
     now_utc: datetime | None = None,
     fs_reader: Callable[[str], str | None] | None = None,
     fs_lister: Callable[[str], list[str]] | None = None,
+    stream_manifest_prefix: str = "manifests/stream",
 ) -> dict[str, Any]:
     """Collect protected snapshot IDs and active writer/loader leases across all pin sources:
 
     1. `{warehouse_root}/{manifest_prefix}/latest.json`
     2. All committed manifests under `{warehouse_root}/{manifest_prefix}/*.json` within
        `pin_horizon_hours` OR among the latest `retain_committed_manifests`
-    3. Active serving pin registry `{warehouse_root}/manifests/serving/active_pins.json`
-    4. Active leases under `{warehouse_root}/locks/*.json`
+    3. Committed stream manifests under `{warehouse_root}/{stream_manifest_prefix}/*/latest.json`
+    4. Active serving pin registries (`active_pins.json`, `stream_active_pins.json`)
+    5. Active leases under `{warehouse_root}/locks/*.json`
     """
     now = now_utc or datetime.now(timezone.utc)
     if now.tzinfo is None:
@@ -227,20 +268,104 @@ def collect_protected_snapshots(
             protected_snapshots.update(_extract_manifest_snapshots(manifest))
             protected_manifest_count += 1
 
-    # 3. Active serving pin registry
+    # 3. Active serving pin registry (batch + stream) and staleness check
+    active_pins_snaps: set[int] = set()
+    active_pins_updated_at: datetime | None = None
+    stream_active_pins_snaps: set[int] = set()
+    pins_stale = False
+    stream_pins_stale = False
+
     pins_raw = reader(f"{base}/manifests/serving/active_pins.json")
     if pins_raw is not None:
         try:
             pins_doc = json.loads(pins_raw)
+            active_pins_updated_at = _parse_iso_utc(pins_doc.get("updated_at"))
             for gen in pins_doc.get("retained_generations", []):
                 if not isinstance(gen, dict):
                     continue
                 serving_pin_count += 1
                 for snap in gen.get("snapshot_ids", {}).values():
                     if snap is not None:
-                        protected_snapshots.add(int(snap))
+                        sid = int(snap)
+                        protected_snapshots.add(sid)
+                        active_pins_snaps.add(sid)
         except json.JSONDecodeError as exc:
-            logger.warning("Failed to parse active_pins.json: %s", exc)
+            pins_stale = True
+            logger.warning("Failed to parse active_pins.json (%s); marking serving pins stale", exc)
+
+    stream_pins_raw = reader(f"{base}/manifests/serving/stream_active_pins.json")
+    if stream_pins_raw is not None:
+        try:
+            sp_doc = json.loads(stream_pins_raw)
+            for gen in sp_doc.get("retained_generations", []):
+                if not isinstance(gen, dict):
+                    continue
+                serving_pin_count += 1
+                for snap in gen.get("snapshot_ids", {}).values():
+                    if snap is not None:
+                        sid = int(snap)
+                        protected_snapshots.add(sid)
+                        stream_active_pins_snaps.add(sid)
+        except json.JSONDecodeError as exc:
+            pins_stale = True
+            stream_pins_stale = True
+            logger.warning("Failed to parse stream_active_pins.json (%s); marking stream pins stale", exc)
+
+    stream_prefix = stream_manifest_prefix.strip("/")
+    stream_latest_entries: list[tuple[datetime, str, set[int]]] = []
+    for s_uri in _list_stream_latest_manifests(
+        spark, warehouse_root, f"{base}/{stream_prefix}", fs_lister=fs_lister
+    ):
+        s_raw = reader(s_uri)
+        if s_raw is None:
+            continue
+        try:
+            s_doc = json.loads(s_raw)
+        except json.JSONDecodeError as exc:
+            logger.warning("Skipping unreadable stream manifest %s: %s", s_uri, exc)
+            continue
+        s_status = s_doc.get("status")
+        if s_status is not None and s_status != "COMMITTED":
+            continue
+        s_snaps = _extract_manifest_snapshots(s_doc)
+        if not s_snaps:
+            continue
+        protected_snapshots.update(s_snaps)
+        protected_manifest_count += 1
+        s_pub = _parse_iso_utc(s_doc.get("published_at")) or datetime.min.replace(tzinfo=timezone.utc)
+        stream_latest_entries.append((s_pub, s_uri, s_snaps))
+
+    if stream_latest_entries:
+        stream_latest_entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        _, newest_stream_uri, newest_stream_snaps = stream_latest_entries[0]
+        if stream_pins_raw is None or not newest_stream_snaps.issubset(stream_active_pins_snaps):
+            pins_stale = True
+            stream_pins_stale = True
+            logger.warning(
+                "Stream serving pins are missing or stale relative to %s; pause expire_snapshots until "
+                "reconciled with serving/load_clickhouse.py --reconcile-pins --stream-pins",
+                newest_stream_uri,
+            )
+
+    if not pins_stale and latest_raw is not None and pins_raw is not None:
+        try:
+            latest_doc = json.loads(latest_raw)
+            latest_pub_at = _parse_iso_utc(latest_doc.get("published_at"))
+            latest_snaps = _extract_manifest_snapshots(latest_doc)
+            if (
+                latest_pub_at is not None
+                and active_pins_updated_at is not None
+                and active_pins_updated_at < latest_pub_at
+                and not latest_snaps.issubset(active_pins_snaps)
+            ):
+                pins_stale = True
+                logger.warning(
+                    "Serving active_pins.json (updated_at=%s) lags behind latest manifest (published_at=%s); keeping snapshot expiration conservative",
+                    active_pins_updated_at.isoformat(),
+                    latest_pub_at.isoformat(),
+                )
+        except json.JSONDecodeError:
+            pins_stale = True
 
     # 4. Active writer/loader leases under locks/*.json
     active_leases: list[dict[str, Any]] = []
@@ -264,6 +389,8 @@ def collect_protected_snapshots(
         "snapshot_ids": protected_snapshots,
         "active_leases": active_leases,
         "has_active_lease": len(active_leases) > 0,
+        "pins_stale": pins_stale,
+        "stream_pins_stale": stream_pins_stale,
         "protected_manifest_count": protected_manifest_count,
         "serving_pin_count": serving_pin_count,
     }
@@ -321,6 +448,7 @@ def maintain_table(
     pinned_snapshots: set[int],
     dry_run: bool = False,
     has_active_lease: bool = False,
+    pins_stale: bool = False,
     active_reader_max_age_hours: int = MIN_ORPHAN_GRACE_HOURS,
 ) -> dict[str, Any]:
     """Run metrics-aware Iceberg compaction, snapshot expiration, and orphan cleanup."""
@@ -332,6 +460,7 @@ def maintain_table(
             "table": table_name,
             "dry_run": True,
             "has_active_lease": has_active_lease,
+            "pins_stale": pins_stale,
             "before": before,
             "after": before,
         }
@@ -347,38 +476,47 @@ def maintain_table(
             """
         ).collect()
 
+    skipped_expire_reason: str | None = None
     if action in ("expire", "all"):
-        now_utc = datetime.now(timezone.utc)
-        min_pinned = None
-        if pinned_snapshots:
-            pinned_csv = ",".join(str(s) for s in sorted(pinned_snapshots))
-            min_pinned = spark.sql(
-                f"SELECT min(committed_at) AS min_ts FROM {table_name}.snapshots WHERE snapshot_id IN ({pinned_csv})"
-            ).collect()[0].min_ts
-        cutoff_dt = compute_expire_cutoff(
-            now_utc=now_utc,
-            older_than_hours=older_than_hours,
-            min_pinned_committed_at=min_pinned,
-            active_reader_max_age_hours=active_reader_max_age_hours,
-        )
-        if min_pinned is not None:
-            logger.info(
-                "Using expire_snapshots cutoff for %s: %s (protecting %d snapshot(s))",
+        if pins_stale:
+            skipped_expire_reason = "stale_serving_pins"
+            logger.warning(
+                "Skipping expire_snapshots on %s because serving pins (active_pins.json / stream_active_pins.json) "
+                "are stale; reconcile with --reconcile-pins [--stream-pins] until verified",
                 table_name,
-                cutoff_dt.isoformat(),
-                len(pinned_snapshots),
             )
+        else:
+            now_utc = datetime.now(timezone.utc)
+            min_pinned = None
+            if pinned_snapshots:
+                pinned_csv = ",".join(str(s) for s in sorted(pinned_snapshots))
+                min_pinned = spark.sql(
+                    f"SELECT min(committed_at) AS min_ts FROM {table_name}.snapshots WHERE snapshot_id IN ({pinned_csv})"
+                ).collect()[0].min_ts
+            cutoff_dt = compute_expire_cutoff(
+                now_utc=now_utc,
+                older_than_hours=older_than_hours,
+                min_pinned_committed_at=min_pinned,
+                active_reader_max_age_hours=active_reader_max_age_hours,
+            )
+            if min_pinned is not None:
+                logger.info(
+                    "Using expire_snapshots cutoff for %s: %s (protecting %d snapshot(s))",
+                    table_name,
+                    cutoff_dt.isoformat(),
+                    len(pinned_snapshots),
+                )
 
-        cutoff_str = cutoff_dt.strftime("%Y-%m-%d %H:%M:%S")
-        spark.sql(
-            f"""
-            CALL lakehouse.system.expire_snapshots(
-                table => '{table_name}',
-                older_than => TIMESTAMP '{cutoff_str}',
-                retain_last => {retain_last_snapshots}
-            )
-            """
-        ).collect()
+            cutoff_str = cutoff_dt.strftime("%Y-%m-%d %H:%M:%S")
+            spark.sql(
+                f"""
+                CALL lakehouse.system.expire_snapshots(
+                    table => '{table_name}',
+                    older_than => TIMESTAMP '{cutoff_str}',
+                    retain_last => {retain_last_snapshots}
+                )
+                """
+            ).collect()
 
     skipped_orphans_reason: str | None = None
     if action in ("orphans", "all"):
@@ -412,6 +550,8 @@ def maintain_table(
         "before": before,
         "after": after,
     }
+    if skipped_expire_reason:
+        result["skipped_expire_reason"] = skipped_expire_reason
     if skipped_orphans_reason:
         result["skipped_orphans_reason"] = skipped_orphans_reason
     return result
@@ -551,10 +691,20 @@ def main(argv: list[str] | None = None) -> int:
                     pinned_snapshots=pinned,
                     dry_run=args.dry_run,
                     has_active_lease=protected["has_active_lease"],
+                    pins_stale=protected["pins_stale"],
                     active_reader_max_age_hours=args.active_reader_max_age_hours,
                 )
             )
-        print(json.dumps({"results": results, "has_active_lease": protected["has_active_lease"]}, indent=2))
+        print(
+            json.dumps(
+                {
+                    "results": results,
+                    "has_active_lease": protected["has_active_lease"],
+                    "pins_stale": protected["pins_stale"],
+                },
+                indent=2,
+            )
+        )
     finally:
         spark.stop()
     return 0

@@ -528,6 +528,156 @@ def test_i3_iceberg_maintenance_protects_all_pins_clamps_expire_and_respects_act
     assert not any("remove_orphan_files" in q for q in sql_calls)
     assert any("expire_snapshots" in q for q in sql_calls)
 
+    # Stale active_pins.json (older than latest.json and missing new snapshot) blocks expire_snapshots
+    (serving_dir / "active_pins.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "updated_at": (now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "retained_generations": [
+                    {"generation_id": "gen-old", "snapshot_ids": {"pageviews_daily": 99}}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (gold_manifests / "latest.json").write_text(
+        json.dumps(
+            {
+                "status": "COMMITTED",
+                "published_at": (now - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "tables": {"pageviews_daily": {"snapshot_id": 205}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    protected_stale = maint.collect_protected_snapshots(
+        spark=None, warehouse_root=str(wh), now_utc=now
+    )
+    assert protected_stale["pins_stale"] is True
+
+    sql_calls.clear()
+    res_stale = maint.maintain_table(
+        spark=_FakeMaintSpark(),
+        table_name="lakehouse.gold.pageviews_daily",
+        action="all",
+        target_file_size_mb=128,
+        older_than_hours=168,
+        retain_last_snapshots=10,
+        pinned_snapshots=protected_stale["snapshot_ids"],
+        has_active_lease=False,
+        pins_stale=protected_stale["pins_stale"],
+    )
+    assert res_stale["skipped_expire_reason"] == "stale_serving_pins"
+    assert not any("expire_snapshots" in q for q in sql_calls)
+
+
+def test_codex_item_a_stream_pin_failure_pauses_iceberg_expiration(tmp_path):
+    maint = _import_iceberg_maintenance()
+    wh = tmp_path / "wh_stream"
+    stream_s1 = wh / "manifests/stream/s1"
+    serving_dir = wh / "manifests/serving"
+    stream_s1.mkdir(parents=True)
+    serving_dir.mkdir(parents=True)
+    now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+
+    (stream_s1 / "latest.json").write_text(
+        json.dumps(
+            {
+                "status": "COMMITTED",
+                "published_at": "2026-12-07T11:50:00Z",
+                "tables": {
+                    "hourly_traffic_summary": {"snapshot_id": 701},
+                    "pageviews_hourly_top": {"snapshot_id": 702},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    sql_calls: list[str] = []
+
+    class _FakeMaintSpark:
+        def sql(self, query: str):
+            norm = " ".join(query.split())
+            sql_calls.append(norm)
+            if ".files" in norm:
+                row = types.SimpleNamespace(file_count=1, total_bytes=1024, avg_bytes=1024)
+            elif ".snapshots" in norm and "min(committed_at)" in norm:
+                row = types.SimpleNamespace(min_ts=now - timedelta(hours=100))
+            else:
+                row = types.SimpleNamespace(cnt=2)
+            return types.SimpleNamespace(collect=lambda: [row])
+
+    # 1. Missing stream_active_pins.json pauses expire_snapshots until reconciled
+    prot_missing = maint.collect_protected_snapshots(spark=None, warehouse_root=str(wh), now_utc=now)
+    assert prot_missing["pins_stale"] is True
+    assert prot_missing["stream_pins_stale"] is True
+    assert {701, 702}.issubset(prot_missing["snapshot_ids"])
+    res_missing = maint.maintain_table(
+        spark=_FakeMaintSpark(),
+        table_name="lakehouse.streaming.hourly_traffic_summary",
+        action="all",
+        target_file_size_mb=128,
+        older_than_hours=168,
+        retain_last_snapshots=10,
+        pinned_snapshots=prot_missing["snapshot_ids"],
+        pins_stale=prot_missing["pins_stale"],
+    )
+    assert res_missing["skipped_expire_reason"] == "stale_serving_pins"
+    assert not any("expire_snapshots" in q for q in sql_calls)
+
+    # 2. Lagging stream_active_pins.json also pauses expire_snapshots
+    (serving_dir / "stream_active_pins.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "retained_generations": [
+                    {
+                        "generation_id": "sgen-old",
+                        "snapshot_ids": {"hourly_traffic_summary": 601, "pageviews_hourly_top": 602},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    prot_lag = maint.collect_protected_snapshots(spark=None, warehouse_root=str(wh), now_utc=now)
+    assert prot_lag["pins_stale"] is True
+    assert prot_lag["stream_pins_stale"] is True
+
+    # 3. Reconciled stream_active_pins.json unblocks expire_snapshots
+    (serving_dir / "stream_active_pins.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "retained_generations": [
+                    {
+                        "generation_id": "sgen-new",
+                        "snapshot_ids": {"hourly_traffic_summary": 701, "pageviews_hourly_top": 702},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    prot_ok = maint.collect_protected_snapshots(spark=None, warehouse_root=str(wh), now_utc=now)
+    assert prot_ok["pins_stale"] is False
+    assert prot_ok["stream_pins_stale"] is False
+    sql_calls.clear()
+    res_ok = maint.maintain_table(
+        spark=_FakeMaintSpark(),
+        table_name="lakehouse.streaming.hourly_traffic_summary",
+        action="all",
+        target_file_size_mb=128,
+        older_than_hours=168,
+        retain_last_snapshots=10,
+        pinned_snapshots=prot_ok["snapshot_ids"],
+        pins_stale=prot_ok["pins_stale"],
+    )
+    assert "skipped_expire_reason" not in res_ok
+    assert any("expire_snapshots" in q for q in sql_calls)
+
 
 # ---------------------------------------------------------------------------
 # I4 & I5: IAM Least Privilege, Serving Auth Template & Durability Runbook
