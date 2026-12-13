@@ -1892,13 +1892,17 @@ def test_regression_loader_fence_token_and_inline_manifest_fallback(tmp_path, mo
     )
     assert rc_ok == 0
 
-    # 4. Inline fallback validate_publication_manifest (when processing.common.manifest unavailable)
-    stubs = {**_make_serving_stubs(), "processing.common.manifest": None}  # type: ignore[dict-item]
+    # 4. Standalone execution binds the single shared validator from processing.common.manifest
+    dockerfile_text = (REPO_ROOT / "serving/Dockerfile").read_text(encoding="utf-8")
+    assert "PYTHONPATH=/app" in dockerfile_text
+    assert "COPY processing/common/ ./processing/common/" in dockerfile_text
+
+    from processing.common import manifest as shared_manifest
+
+    stubs = _make_serving_stubs()
     saved = {k: sys.modules.get(k) for k in stubs}
     for k, v in stubs.items():
-        if v is None:
-            sys.modules[k] = None  # type: ignore[assignment]
-        elif k not in sys.modules:
+        if k not in sys.modules:
             sys.modules[k] = v
     try:
         spec = importlib.util.spec_from_file_location(
@@ -1913,6 +1917,10 @@ def test_regression_loader_fence_token_and_inline_manifest_fallback(tmp_path, mo
                 sys.modules.pop(k, None)
             else:
                 sys.modules[k] = orig
+
+    assert standalone_mod.validate_publication_manifest is shared_manifest.validate_publication_manifest
+    assert standalone_mod.validate_stream_manifest is shared_manifest.validate_stream_manifest
+    assert standalone_mod.ManifestValidationError is shared_manifest.ManifestValidationError
 
     bad_cutoff = json.loads(json.dumps(manifest_payload))
     bad_cutoff["cutoff_hour"] = "not-a-timestamp"

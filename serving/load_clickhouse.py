@@ -54,177 +54,18 @@ try:
     )
     from processing.common.s3a import resolve_s3_endpoint
 except ImportError:
-    REQUIRED_GOLD_TABLES = (
-        "pageviews_daily",
-        "hourly_traffic_summary",
-        "pageviews_hourly_top",
-        "attention_bursts",
+    _repo_root = str(Path(__file__).resolve().parents[1])
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
+    from processing.common.manifest import (
+        REQUIRED_GOLD_TABLES,
+        REQUIRED_STREAM_TABLES,
+        ManifestValidationError,
+        normalize_warehouse_root,
+        validate_publication_manifest,
+        validate_stream_manifest,
     )
-    REQUIRED_STREAM_TABLES = (
-        "hourly_traffic_summary",
-        "pageviews_hourly_top",
-    )
-
-    def resolve_s3_endpoint() -> str | None:  # type: ignore[misc]
-        for var in ("S3_ENDPOINT", "AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL"):
-            val = os.environ.get(var, "").strip()
-            if val:
-                return val
-        return None
-
-    class ManifestValidationError(ValueError):
-        """Raised when a Gold publication manifest violates the strict publication contract."""
-
-    def normalize_warehouse_root(uri: str) -> str:
-        cleaned = str(uri or "").strip().rstrip("/")
-        if cleaned.startswith("s3a://"):
-            cleaned = "s3://" + cleaned[len("s3a://") :]
-        return cleaned
-
-    def _parse_iso_utc_datetime(value: Any, field_name: str) -> datetime:
-        if not isinstance(value, str) or not value.strip():
-            raise ManifestValidationError(
-                f"Manifest field '{field_name}' must be a non-empty ISO UTC timestamp string."
-            )
-        text = value.strip()
-        if text.endswith("Z"):
-            text = text[:-1] + "+00:00"
-        try:
-            dt = datetime.fromisoformat(text)
-        except ValueError as exc:
-            raise ManifestValidationError(
-                f"Manifest field '{field_name}' has invalid timestamp '{value}'."
-            ) from exc
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc)
-
-    def validate_publication_manifest(
-        manifest: Any,
-        expected_catalog_type: str | None = None,
-        expected_warehouse_root: str | None = None,
-        req_start_date: date | str | None = None,
-        req_end_date: date | str | None = None,
-    ) -> dict[str, Any]:
-        if not isinstance(manifest, dict):
-            raise ManifestValidationError("Manifest must be a JSON object.")
-        sv = manifest.get("schema_version")
-        if not isinstance(sv, int) or isinstance(sv, bool) or sv not in (1, 2):
-            raise ManifestValidationError(f"Invalid schema_version={sv!r}.")
-        if not isinstance(manifest.get("run_id"), str) or not manifest["run_id"].strip():
-            raise ManifestValidationError("Manifest run_id must be non-empty.")
-        if manifest.get("status") != "COMMITTED":
-            raise ManifestValidationError(f"Non-COMMITTED manifest: {manifest.get('status')!r}.")
-        ct = manifest.get("catalog_type")
-        if not isinstance(ct, str) or not ct.strip():
-            raise ManifestValidationError("Manifest catalog_type missing.")
-        if expected_catalog_type is not None and ct != expected_catalog_type:
-            raise ManifestValidationError(f"catalog_type mismatch: {ct!r} != {expected_catalog_type!r}.")
-        wr = manifest.get("warehouse_root")
-        if not isinstance(wr, str) or not wr.strip():
-            raise ManifestValidationError("Manifest warehouse_root missing.")
-        if expected_warehouse_root is not None and (
-            normalize_warehouse_root(wr) != normalize_warehouse_root(expected_warehouse_root)
-        ):
-            raise ManifestValidationError(f"warehouse_root mismatch: {wr!r} != {expected_warehouse_root!r}.")
-        try:
-            m_start = datetime.strptime(str(manifest.get("start_date", "")), "%Y-%m-%d").date()
-            m_end = datetime.strptime(str(manifest.get("end_date", "")), "%Y-%m-%d").date()
-        except ValueError as exc:
-            raise ManifestValidationError("Invalid start_date/end_date in manifest.") from exc
-        if m_end < m_start:
-            raise ManifestValidationError("Manifest end_date < start_date.")
-        if req_start_date is not None:
-            rs = req_start_date if isinstance(req_start_date, date) else datetime.strptime(str(req_start_date), "%Y-%m-%d").date()
-            if m_start > rs:
-                raise ManifestValidationError("Manifest start_date does not cover requested start_date.")
-        if req_end_date is not None:
-            re_ = req_end_date if isinstance(req_end_date, date) else datetime.strptime(str(req_end_date), "%Y-%m-%d").date()
-            if m_end < re_:
-                raise ManifestValidationError("Manifest end_date does not cover requested end_date.")
-        tables = manifest.get("tables")
-        if not isinstance(tables, dict):
-            raise ManifestValidationError("Manifest tables must be a dict.")
-        for t in REQUIRED_GOLD_TABLES:
-            entry = tables.get(t)
-            if not isinstance(entry, dict):
-                raise ManifestValidationError(f"Missing table {t} in manifest.")
-            sid = entry.get("snapshot_id")
-            if not isinstance(sid, int) or isinstance(sid, bool) or sid <= 0:
-                raise ManifestValidationError(f"Invalid snapshot_id for {t}: {sid!r}.")
-        if sv >= 2:
-            cov = manifest.get("coverage_status")
-            pub = manifest.get("publication_status")
-            if cov not in ("complete", "partial"):
-                raise ManifestValidationError(f"Invalid v2 coverage_status={cov!r}.")
-            if pub not in ("final", "provisional"):
-                raise ManifestValidationError(f"Invalid v2 publication_status={pub!r}.")
-            if (cov == "complete" and pub != "final") or (cov == "partial" and pub != "provisional"):
-                raise ManifestValidationError(
-                    f"Inconsistent manifest v2 status pair: coverage_status={cov!r}, publication_status={pub!r}."
-                )
-            _parse_iso_utc_datetime(manifest.get("cutoff_hour"), "cutoff_hour")
-            eh = manifest.get("expected_hours")
-            ah = manifest.get("available_hours")
-            if not isinstance(eh, int) or isinstance(eh, bool) or eh < 0:
-                raise ManifestValidationError("Invalid v2 expected_hours.")
-            if not isinstance(ah, int) or isinstance(ah, bool) or ah < 0 or ah > eh:
-                raise ManifestValidationError("Invalid v2 available_hours.")
-            if cov == "complete" and (
-                eh != (m_end - m_start).days * 24 + 24
-                or ah != eh
-                or manifest.get("missing_hours")
-                or manifest.get("unpublished_hours")
-            ):
-                raise ManifestValidationError("Final coverage must include every hour of the date range.")
-        return manifest
-
-    def validate_stream_manifest(
-        manifest: Any,
-        expected_catalog_type: str | None = None,
-        expected_warehouse_root: str | None = None,
-        expected_session_id: str | None = None,
-    ) -> dict[str, Any]:
-        if not isinstance(manifest, dict):
-            raise ManifestValidationError("Stream manifest must be a JSON object.")
-        if manifest.get("schema_version") != 1 or manifest.get("source_mode") != "stream":
-            raise ManifestValidationError("Invalid stream manifest schema_version or source_mode.")
-        if manifest.get("status") != "COMMITTED" or manifest.get("publication_status") != "provisional":
-            raise ManifestValidationError("Stream manifest must have status=COMMITTED and publication_status=provisional.")
-        for req_str in ("run_id", "session_id", "catalog_type", "warehouse_root"):
-            if not isinstance(manifest.get(req_str), str) or not manifest[req_str].strip():
-                raise ManifestValidationError(f"Stream manifest missing {req_str}.")
-        if expected_session_id is not None and manifest["session_id"] != expected_session_id:
-            raise ManifestValidationError("Stream manifest session_id mismatch.")
-        if expected_catalog_type is not None and manifest["catalog_type"] != expected_catalog_type:
-            raise ManifestValidationError("Stream manifest catalog_type mismatch.")
-        if expected_warehouse_root is not None and (
-            normalize_warehouse_root(manifest["warehouse_root"]) != normalize_warehouse_root(expected_warehouse_root)
-        ):
-            raise ManifestValidationError("Stream manifest warehouse_root mismatch.")
-        tables = manifest.get("tables")
-        if not isinstance(tables, dict):
-            raise ManifestValidationError("Stream manifest tables must be a dict.")
-        for t in REQUIRED_STREAM_TABLES:
-            entry = tables.get(t)
-            sid = entry.get("snapshot_id") if isinstance(entry, dict) else None
-            if not isinstance(sid, int) or isinstance(sid, bool) or sid <= 0:
-                raise ManifestValidationError(f"Invalid snapshot_id for stream table {t}.")
-        etr = manifest.get("event_time_range")
-        if not isinstance(etr, dict) or "start_hour" not in etr or "end_hour" not in etr:
-            raise ManifestValidationError("Stream manifest missing event_time_range.")
-        if etr["start_hour"] or etr["end_hour"]:
-            s_dt = _parse_iso_utc_datetime(etr["start_hour"], "start_hour")
-            e_dt = _parse_iso_utc_datetime(etr["end_hour"], "end_hour")
-            if e_dt < s_dt:
-                raise ManifestValidationError("Stream manifest end_hour < start_hour.")
-        _parse_iso_utc_datetime(manifest.get("cutoff_hour"), "cutoff_hour")
-        cov = manifest.get("coverage")
-        if not isinstance(cov, dict) or cov.get("coverage_scope") not in ("full", "subset"):
-            raise ManifestValidationError("Stream manifest invalid coverage.")
-        if not isinstance(manifest.get("source_versions"), dict):
-            raise ManifestValidationError("Stream manifest invalid source_versions.")
-        return manifest
+    from processing.common.s3a import resolve_s3_endpoint
 
 
 logging.basicConfig(
