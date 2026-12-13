@@ -13,8 +13,8 @@
   "event_hour": "2026-11-01T01:00:00Z",
   "effective_rate_eps": 20.0,
   "speedup_factor": 0.0,
-  "start": 1797068599.8900774,
-  "end": 1797068797.7930238,
+  "start": 71.9891834,
+  "end": 269.8921298,
   "stride": 450,
   "target_eps": 20,
   "sha256": "4246d0935a106d08603999f342d67a13e531b66c2b51b20e3dd30d96c04ccfcd"

@@ -17,7 +17,7 @@ Refresh Data
 
 Historical burst examples
 
-Saved batch observations from k3s-m7i-20261211T182903Z · gen-20261212T032127Z-3dd793
+Saved batch observations from k3s-m7i-pilot · gen-3dd793
 
 These examples come from the original November pilot before the parser correction. They are separate from the active publication and replay totals.
 

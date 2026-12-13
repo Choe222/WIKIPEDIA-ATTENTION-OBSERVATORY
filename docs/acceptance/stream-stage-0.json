@@ -1,9 +1,9 @@
 {
   "status": "committed",
-  "run_id": "stream-accept-b0-20261212T094250Z",
+  "run_id": "stream-accept-b0",
   "session_id": "accept",
-  "generation_id": "sgen-20261212T094334Z-360570",
-  "table_prefix": "stream_pub_sg_20261212T094334_360570_",
+  "generation_id": "sgen-360570",
+  "table_prefix": "stream_pub_sg_360570_",
   "counts": {
     "hourly_traffic_summary": 2,
     "pageviews_hourly_top": 113
@@ -16,6 +16,6 @@
   "load_bytes": 5174,
   "load_elapsed_ms": 327,
   "peak_rss_mb": 151.08,
-  "begin": 1797068614.8164983,
-  "finished": 1797068615.1788251
+  "begin": 86.9156043,
+  "finished": 87.2779311
 }

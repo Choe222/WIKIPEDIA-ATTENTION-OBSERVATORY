@@ -1,9 +1,9 @@
 {
   "generation": {
-    "run_id": "gold-local-20261212T101145Z",
-    "generation_id": "gen-20261212T102347Z-0ddf7c",
-    "table_prefix": "pub_g_20261212T102347_0ddf7c_",
-    "published_at": "2026-12-12 10:23:47.322000",
+    "run_id": "gold-local",
+    "generation_id": "gen-0ddf7c",
+    "table_prefix": "pub_g_0ddf7c_",
+    "published_at": null,
     "start_date": "2026-11-01",
     "end_date": "2026-11-01",
     "cutoff_hour": "2026-11-01T23:00:00Z",
@@ -276,8 +276,8 @@
     "build_refresh_seconds": null,
     "speedup": 20.16,
     "storage_stats": {
-      "detail_table": "pub_g_20261212T102347_0ddf7c_gold_pageviews_daily",
-      "preagg_table": "pub_g_20261212T102347_0ddf7c_daily_traffic_summary",
+      "detail_table": "pub_g_0ddf7c_gold_pageviews_daily",
+      "preagg_table": "pub_g_0ddf7c_daily_traffic_summary",
       "detail_rows": 5882068,
       "detail_bytes": 146648669,
       "preagg_rows": 2,

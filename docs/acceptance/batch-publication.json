@@ -1,7 +1,7 @@
 {
-  "run_id": "gold-local-20261212T101145Z",
-  "generation_id": "gen-20261212T102347Z-0ddf7c",
-  "table_prefix": "pub_g_20261212T102347_0ddf7c_",
+  "run_id": "gold-local",
+  "generation_id": "gen-0ddf7c",
+  "table_prefix": "pub_g_0ddf7c_",
   "counts": {
     "pageviews_daily": 5882068,
     "hourly_traffic_summary": 48,
@@ -14,6 +14,6 @@
     "pageviews_hourly_top": 985978477439906443,
     "attention_bursts": 6766553331045276593
   },
-  "begin": 1797071027.3223429,
-  "finished": 1797071033.8398483
+  "begin": 2499.4214489,
+  "finished": 2505.9389543
 }

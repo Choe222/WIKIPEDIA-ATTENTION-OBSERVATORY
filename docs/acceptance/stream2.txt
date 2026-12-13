@@ -39,13 +39,13 @@ Coverage / Scope
 
 Wall-Clock Published (UTC)
 
-2026-12-12 09:52:17 UTC
+[omitted]
 
 Stream Generation
 
-sgen-20261212T095217Z-98576e
+sgen-98576e
 
-Session ID: accept | Run ID: stream-accept-b35-20261212T095200Z | In-progress hours: 0 | UI refreshed (wall-clock): 2026-12-12 09:52:19 UTC | Switch to Historical batch for causal attention burst inspection.
+Session ID: accept | Run ID: stream-accept-b35 | In-progress hours: 0 | UI refreshed (wall-clock): [omitted] | Switch to Historical batch for causal attention burst inspection.
 
 1. Streaming Replay EN vs VI Hourly Traffic (Provisional)
 

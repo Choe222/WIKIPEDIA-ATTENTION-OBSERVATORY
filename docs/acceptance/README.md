@@ -1,6 +1,12 @@
-# Local verification on 12 December 2026
+# Local verification
 
 This run complements the earlier four-host k3s measurements. It exercised the working tree on one host using Docker. The [reproduction steps](reproduce/README.md) specify the filesystem adapters. The [image IDs](images.txt) identify the execution environments. No local measurement estimates EC2 performance.
+
+## Browser refresh verification
+
+A fresh ClickHouse instance served the existing local Iceberg snapshots to Streamlit. In Chrome, the batch view showed the published generation, 24/24 final hours, 186,932,954 EN views and 1,061,478 VI views. Changing the language switched the long-tail panel. The historical tab displayed Lê Quốc Phong with 6,094 views at 05 UTC on 12 November from the separate pilot archive.
+
+After publishing the second saved stream manifest, **Refresh Data** kept the same browser tab in Streaming replay. The [values read from the UI](refresh.csv) matched the traffic snapshots. Coverage advanced from 2/2 to 3/3 subset hours. The total rose from 31,541 to 540,970 views. This validates live publication and refresh using saved inputs. Kafka and Spark were exercised in the original run below.
 
 ## Replay, publication and independent parity
 
@@ -34,22 +40,22 @@ Each rate has one run on a different input sample. The slope is a least-squares 
 
 ## Browser demonstration
 
-1. Open [the two-hour replay](stream1.png) and check 31,478 English plus 63 Vietnamese views. The total is 31,541. The [displayed values](stream1.txt) identify the generation, cutoff and selected hour.
-2. Compare [the next publication](stream2.png). The hour advances to 02:00 UTC and the [displayed totals](stream2.txt) reach 538,480 plus 2,490. Their sum matches the independent batch. The increase of 509,429 matches the third sample exactly.
-3. Select [Historical burst examples](archive.png). The [Vietnamese case](archive.txt) comes from a separate archived k3s generation. At 05:00 UTC on 12 November, Lê Quốc Phong received 6,094 views against a prior mean of 24.49. The smoothed ratio was 239.14×. Two hours was the elapsed episode duration at detection. No online burst detector or explanation for the spike is inferred.
-4. An isolated instance pointed at an unavailable ClickHouse endpoint showed a [connection error](rejected.png). The failed initial test exposed a traceback during client construction. The corrected UI distinguishes a failed read from an empty publication.
+1. Open [the two-hour replay](stream1.pdf) and check 31,478 English plus 63 Vietnamese views. The total is 31,541. The [displayed values](stream1.txt) identify the generation, cutoff and selected hour.
+2. Compare [the next publication](stream2.pdf). The hour advances to 02:00 UTC and the [displayed totals](stream2.txt) reach 538,480 plus 2,490. Their sum matches the independent batch. The increase of 509,429 matches the third sample exactly.
+3. Select [Historical burst examples](archive.pdf). The [Vietnamese case](archive.txt) comes from a separate archived k3s generation. At 05:00 UTC on 12 November, Lê Quốc Phong received 6,094 views against a prior mean of 24.49. The smoothed ratio was 239.14×. Two hours was the elapsed episode duration at detection. No online burst detector or explanation for the spike is inferred.
+4. An isolated instance pointed at an unavailable ClickHouse endpoint showed a [connection error](rejected.png) with a [readable message](rejected.txt). The failed initial test exposed a traceback during client construction. The corrected UI distinguishes a failed read from an empty publication.
 
-The original distributed E04 trial had five transient batches. Keep its timing and the E05 recovery trial separate from this local run. No broker failure was injected here.
+The [distributed E04 trace](../cloud-final/e04_progress.csv) contains 21 nonempty batches. Its timings and the E05 recovery trials are separate from this local run. No broker failure was injected here.
 
 ## Corrected `2026-11-01` batch rebuild, pinned E01 parity and serving check
 
-1. **Archive-backed ingestion and Silver/Gold build (`2026-11-01` UTC, 24 hours):** Downloaded and SHA-256-verified all 24 upstream Wikimedia gzip files ([source hashes](source.sha256); `1,055,307,977 B` compressed). [Ingest metadata](ingest-summary.json) records `119,373,882` upstream lines and `44,943,859` kept `en/vi` lines (`363,511,206 B` recompressed; `1,304,410,985 B` uncompressed selected text; `~31.5 min` wall-clock including serial download). Local Spark Silver read `44,943,859` rows across six four-hour appends (`silver0.json`–`silver20.json`) with **`0` corrupt rows**. Gold ([manifest](gold.json), `run_id=gold-local-20261212T101145Z`, `346 s`) certified `24/24` hours (`publication_status=final`, `coverage_status=complete`) with positive snapshots across all four Gold tables (`5,882,068` daily rows; `187,994,432` views; `0` bursts because a single 24-hour slice lacks `24` prior hours).
-2. **Manifest-pinned ClickHouse publication & E01 exact equivalence ([publication](batch-publication.json), [E01 output](e01.json)):** Published `gen-20261212T102347Z-0ddf7c` (`pub_g_20261212T102347_0ddf7c_`) in `6.52 s` wall-clock with all four Iceberg snapshot IDs matching `gold.json`. In this single local trial (distinct from the pre-fix 30-day k3s failures):
+1. **Archive-backed ingestion and Silver/Gold build (`2026-11-01` UTC, 24 hours):** Downloaded and SHA-256-verified all 24 upstream Wikimedia gzip files ([source hashes](source.sha256); `1,055,307,977 B` compressed). [Ingest metadata](ingest-summary.json) records `119,373,882` upstream lines and `44,943,859` kept `en/vi` lines (`363,511,206 B` recompressed; `1,304,410,985 B` uncompressed selected text; `~31.5 min` wall-clock including serial download). Local Spark Silver read `44,943,859` rows across six four-hour appends (`silver0.json`–`silver20.json`) with **`0` corrupt rows**. Gold ([manifest](gold.json), `run_id=gold-local`, `346 s`) certified `24/24` hours (`publication_status=final`, `coverage_status=complete`) with positive snapshots across all four Gold tables (`5,882,068` daily rows; `187,994,432` views; `0` bursts because a single 24-hour slice lacks `24` prior hours).
+2. **Manifest-pinned ClickHouse publication & E01 exact equivalence ([publication](batch-publication.json), [E01 output](e01.json)):** Published `gen-0ddf7c` (`pub_g_0ddf7c_`) in `6.52 s` wall-clock with all four Iceberg snapshot IDs matching `gold.json`. In this single local trial (distinct from the pre-fix 30-day k3s failures):
    - **Cross-engine `Q1` PASS:** `133.39 s` raw vs `15.12 ms` cold / `15.29 ms` warm median (`~8,725×` warm; exact top-20 EN rankings).
    - **Cross-engine `Q2` PASS:** `135.89 s` raw vs `5.62 ms` cold / `3.36 ms` warm median (`en: 186,932,954` views / `5,748,300` pages; `vi: 1,061,478` views / `133,768` pages).
    - **Cross-engine `Q3` PASS:** `128.25 s` raw vs `59.39 ms` cold / `66.17 ms` warm median (`1-9: 4,241,243`; `10-99: 1,244,966`; `100-999: 237,837`; `1000+: 24,254`).
    - **Same-engine `iterations=5` PASS:** `86.228 ms` detail (`5,882,068` rows / `146,648,669 B`) vs `4.277 ms` preaggregated (`2` rows / `760 B`), **`20.16×`** speedup, `rows_match=true`, `storage_overhead_ratio=5e-06`.
-3. **English & Vietnamese analytical results & reconciled Historical UI ([EN suite](queries-en.json), [VI suite](queries-vi.json), [EN capture](batch.png) / [values](batch.txt), [VI capture](batch-vi.png) / [values](batch-vi.txt)):**
+3. **English & Vietnamese analytical results & reconciled Historical UI ([EN suite](queries-en.json), [VI suite](queries-vi.json), [EN capture](batch.pdf) / [values](batch.txt), [VI capture](batch-vi.pdf) / [values](batch-vi.txt)):**
    - **EN:** `Main_Page` leads (`3,765,122` views), followed by `Haley_Stevens` (`318,383`); `top_1pct_share_pct = 51.9%` (`q03` `4,917.1 ms` warm median vs `4.27 ms` on precomputed `q01`).
    - **VI:** `Trang_Chính` leads (`19,884`), followed by `Tình_dục_với_động_vật` (`15,784`); the quote-and-backslash title `"Tháng_11_\"Chay_Tịnh\""` (`1,291` views, rank `18`) is preserved cleanly across Silver, ClickHouse and the UI; `top_1pct_share_pct = 30.74%`. `days_observed=1` cannot establish weekday patterns or `24h` prior baselines.
    - Fresh serving image `wiki-accept-serving:1212` (`sha256:7819b88e...`) verified `/app/queries/q01..q06*.sql`, `/app/historical_bursts.json`, and module imports cleanly; UI containers ran pinned image digests listed in [images.txt](images.txt).

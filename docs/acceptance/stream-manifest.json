@@ -14,8 +14,8 @@
     "start_hour": "2026-11-01T00:00:00Z"
   },
   "publication_status": "provisional",
-  "published_at": "2026-12-12T09:52:00Z",
-  "run_id": "stream-accept-b35-20261212T095200Z",
+  "published_at": null,
+  "run_id": "stream-accept-b35",
   "schema_version": 1,
   "session_id": "accept",
   "source_mode": "stream",

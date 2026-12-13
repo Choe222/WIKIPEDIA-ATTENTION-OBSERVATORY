@@ -37,7 +37,7 @@ Data Cutoff (UTC)
 
 Published At (UTC)
 
-2026-12-12 10:23:47 UTC
+[omitted]
 
 Coverage / Status
 
@@ -45,13 +45,13 @@ Coverage / Status
 
 UI Refreshed At (UTC)
 
-2026-12-12 10:24:53 UTC
+[omitted]
 
 Generation ID
 
-gen-20261212T102347Z-0ddf7c
+gen-0ddf7c
 
-Run ID: gold-local-20261212T101145Z | Coverage state: complete | Publication state: FINAL
+Run ID: gold-local | Coverage state: complete | Publication state: FINAL
 
 1. Cross-Language Traffic Overview
 
