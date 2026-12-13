@@ -69,7 +69,7 @@ After success or failure, verify the instance IDs in the state file and all inst
 .venv/bin/python scripts/linode_k3s_cluster.py status
 ```
 
-Check remaining resources and storage charges independently. The bucket and retained checkpoints have their own lifecycle. See [serving recovery](../infra/runbooks/serving_durability_and_recovery.md) for rollback.
+Check remaining resources and storage charges independently. The bucket and retained checkpoints have their own lifecycle. See [serving and stream recovery](../infra/runbooks/serving_durability_and_recovery.md) for empty ClickHouse rebuild (`--verify-active-generation`, `--reconcile-pins`) and Kafka PVC pod-replacement or pre-publication verified fresh-session recovery (Procedure E).
 
 ## 3. Reference versions
 
