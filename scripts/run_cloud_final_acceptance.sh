@@ -542,6 +542,7 @@ phase_e() {
     local SERVER_NODE
     SERVER_NODE=$(kubectl get nodes -l 'wiki-obs/role=server' -o jsonpath='{.items[0].metadata.name}')
     kubectl uncordon "${SERVER_NODE}" >/dev/null 2>&1 || true
+    # Scaling ClickHouse to 0 preserves published tables on the clickhouse-data PVC; phase_f verifies/republishes before serving.
     kubectl -n wiki-obs scale deployment clickhouse dashboard --replicas=0
     kubectl -n wiki-obs scale statefulset spark-worker --replicas=3
     kubectl -n wiki-obs scale deployment kafka --replicas=1
@@ -866,7 +867,7 @@ phase_f() {
         --catalog-type hadoop --warehouse-prefix "${WAREHOUSE_PREFIX}" \
         --require-manifest --manifest-uri /evidence/gold_publication_manifest.json \
         --batch-rows 200000 \
-        --start-date "${START_DATE}" --end-date "${END_DATE}" | tee "${OUT_DIR}/clickhouse_batch_load.json"
+        --start-date "${START_DATE}" --end-date "${END_DATE}" | tee "${OUT_DIR}/clickhouse_batch_load.txt"
 
     # Publish distributed unsampled 2026-11-01T00 replay stream generation
     docker run --rm --network host "${DOCKER_ENV_ARGS[@]}" -u "$(id -u):$(id -g)" -e HOME=/tmp "${SERVING_IMG}" \
@@ -875,7 +876,7 @@ phase_f() {
         --session-id "${RUN_ID}-parity-v2" \
         --warehouse-prefix "${STREAM_WAREHOUSE_PREFIX}" \
         --ch-host 127.0.0.1 --ch-port 8123 --ch-user wiki_obs --ch-db wiki_obs \
-        --once | tee "${OUT_DIR}/clickhouse_stream_publish.json"
+        --once | tee "${OUT_DIR}/clickhouse_stream_publish.txt"
 
     kubectl -n wiki-obs exec deployment/clickhouse -- clickhouse-client --database wiki_obs \
         --query "SELECT * FROM publication_log FORMAT Vertical" > "${OUT_DIR}/publication_log.txt"
@@ -930,6 +931,11 @@ PY
         --out-json "${OUT_DIR}/spark_event_logs_analysis.json"
 
     curl -fsS "http://127.0.0.1:8501/_stcore/health" -o "${OUT_DIR}/dashboard_health.txt"
+    docker run --rm --network host "${DOCKER_ENV_ARGS[@]}" -u "$(id -u):$(id -g)" -e HOME=/tmp "${SERVING_IMG}" \
+        python /app/load_clickhouse.py \
+        --bucket "${BUCKET}" --region "${AWS_REGION}" \
+        --ch-host 127.0.0.1 --ch-port 8123 --database wiki_obs --ch-user wiki_obs \
+        --verify-active-generation
     echo "PHASE F COMPLETED; dashboard live on :8501 for Playwright capture."
 }
 

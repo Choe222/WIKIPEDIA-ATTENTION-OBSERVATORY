@@ -1,3 +1,18 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: kafka-data
+  namespace: wiki-obs
+  labels:
+    app: kafka
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 20Gi
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -7,6 +22,8 @@ metadata:
     app: kafka
 spec:
   replicas: 0
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: kafka
@@ -17,6 +34,8 @@ spec:
     spec:
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
+      securityContext:
+        fsGroup: 1000
       nodeSelector:
         wiki-obs/role: server
       containers:
@@ -46,7 +65,7 @@ spec:
             - name: KAFKA_CONTROLLER_QUORUM_VOTERS
               value: "1@127.0.0.1:9093"
             - name: KAFKA_LOG_DIRS
-              value: "/tmp/kraft-combined-logs"
+              value: "/var/lib/kafka/data/kraft-combined-logs"
             - name: KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR
               value: "1"
             - name: KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR
@@ -66,6 +85,9 @@ spec:
               name: plaintext
             - containerPort: 19092
               name: private
+          volumeMounts:
+            - name: kafka-data
+              mountPath: /var/lib/kafka/data
           readinessProbe:
             tcpSocket:
               port: 19092
@@ -79,3 +101,7 @@ spec:
             limits:
               cpu: "2000m"
               memory: "2560Mi"
+      volumes:
+        - name: kafka-data
+          persistentVolumeClaim:
+            claimName: kafka-data

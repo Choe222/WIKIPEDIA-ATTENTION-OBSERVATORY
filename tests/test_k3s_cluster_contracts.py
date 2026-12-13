@@ -65,6 +65,15 @@ def test_k8s_manifests_enforce_multinode_anti_affinity_and_safety():
     kafka_yaml = (k8s_dir / "kafka.yaml").read_text(encoding="utf-8")
     assert "PRIVATE://$(CONTROL_PRIVATE_IP):19092" in kafka_yaml
     assert "replicas: 0" in kafka_yaml
+    assert "persistentVolumeClaim:" in kafka_yaml and "claimName: kafka-data" in kafka_yaml
+    assert "type: Recreate" in kafka_yaml
+    assert "mountPath: /var/lib/kafka/data" in kafka_yaml
+    assert "/var/lib/kafka/data/kraft-combined-logs" in kafka_yaml
+
+    clickhouse_yaml = (k8s_dir / "clickhouse.yaml").read_text(encoding="utf-8")
+    assert "persistentVolumeClaim:" in clickhouse_yaml and "claimName: clickhouse-data" in clickhouse_yaml
+    assert "type: Recreate" in clickhouse_yaml
+    assert "emptyDir:" not in clickhouse_yaml
 
     for mf in k8s_dir.glob("*.yaml"):
         text = mf.read_text(encoding="utf-8")
@@ -166,3 +175,5 @@ def test_s3_compatible_endpoint_portability_helpers(monkeypatch):
 def test_cloud_final_acceptance_runner_syntax():
     script = REPO_ROOT / "scripts/run_cloud_final_acceptance.sh"
     assert subprocess.run(["bash", "-n", str(script)], check=False).returncode == 0
+    text = script.read_text(encoding="utf-8")
+    assert "--verify-active-generation" in text

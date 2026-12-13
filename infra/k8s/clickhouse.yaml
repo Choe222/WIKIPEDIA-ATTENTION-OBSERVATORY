@@ -1,3 +1,18 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: clickhouse-data
+  namespace: wiki-obs
+  labels:
+    app: clickhouse
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 30Gi
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -7,6 +22,8 @@ metadata:
     app: clickhouse
 spec:
   replicas: 0
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: clickhouse
@@ -59,4 +76,5 @@ spec:
           configMap:
             name: clickhouse-init-sql
         - name: clickhouse-data
-          emptyDir: {}
+          persistentVolumeClaim:
+            claimName: clickhouse-data
