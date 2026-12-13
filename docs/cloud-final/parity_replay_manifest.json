@@ -1,6 +1,6 @@
 {
   "bucket": "example-bucket",
-  "completed_at": "2026-12-13T07:45:29.724474+00:00",
+  "completed_at": null,
   "end_hour": "2026-11-01T00:00:00Z",
   "hours": [
     {
@@ -21,11 +21,11 @@
     }
   ],
   "rate_limit": 5000.0,
-  "run_id": "k3s-linode-20261213T021810Z-parity",
+  "run_id": "k3s-linode-final-parity",
   "source_revision": 1,
   "speedup_factor": 0.0,
   "start_hour": "2026-11-01T00:00:00Z",
-  "started_at": "2026-12-13T07:39:29.658291+00:00",
-  "topic": "wiki.stream.parity.k3s-linode-20261213T021810Z",
+  "started_at": null,
+  "topic": "wiki.stream.parity.k3s-linode-final",
   "total_delivered": 1797378
 }

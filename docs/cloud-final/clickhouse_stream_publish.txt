@@ -1,0 +1,28 @@
+INFO Found credentials in environment variables.
+INFO Found endpoint for s3 via: environment_service.
+INFO Found credentials in environment variables.
+INFO Resolved Iceberg metadata (hadoop): s3://example-bucket/iceberg-warehouse-k3s-v2-stream/streaming/parity_v2_hourly_summary/metadata/v2.metadata.json
+INFO Defaulting to PyArrow FileIO
+INFO Published 2 rows (views=8330501) into wiki_obs.stream_pub_sg_aeb598_stream_hourly_traffic_summary partition 2026-11-01 atomically
+INFO Resolved Iceberg metadata (hadoop): s3://example-bucket/iceberg-warehouse-k3s-v2-stream/streaming/parity_v2_hourly_top/metadata/v2.metadata.json
+INFO Defaulting to PyArrow FileIO
+INFO Published 200 rows (views=482278) into wiki_obs.stream_pub_sg_aeb598_stream_pageviews_hourly_top partition 2026-11-01 atomically
+{
+  "counts": {
+    "hourly_traffic_summary": 2,
+    "pageviews_hourly_top": 200
+  },
+  "generation_id": "sgen-aeb598",
+  "load_bytes": 7815,
+  "load_elapsed_ms": 1998,
+  "load_rows": 202,
+  "peak_rss_mb": 175.55,
+  "run_id": "stream-k3s-linode-final-parity-v2-b10",
+  "session_id": "k3s-linode-final-parity-v2",
+  "snapshots": {
+    "hourly_traffic_summary": 5656374848974620390,
+    "pageviews_hourly_top": 2973662805337798983
+  },
+  "status": "committed",
+  "table_prefix": "stream_pub_sg_aeb598_"
+}
