@@ -1,6 +1,6 @@
 {
-  "run": "k3s-m7i-20261211T182903Z",
-  "generation": "gen-20261212T032127Z-3dd793",
+  "run": "k3s-m7i-pilot",
+  "generation": "gen-3dd793",
   "en": [
     {
       "event_hour": "2026-11-05 20:00:00",

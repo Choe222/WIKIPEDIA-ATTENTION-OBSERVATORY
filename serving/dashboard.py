@@ -745,12 +745,12 @@ def main() -> None:
     with refresh_col:
         if st.button("Refresh Data", use_container_width=True):
             st.cache_data.clear()
-            st.rerun()
 
     selected_mode = (
         st.sidebar.radio(
             "Data Source Mode",
             [SOURCE_MODE_BATCH, SOURCE_MODE_STREAM, SOURCE_MODE_ARCHIVE],
+            key="data_source_mode",
             index=0,
             help="Historical batch and Streaming replay are isolated publications and never combined.",
         )

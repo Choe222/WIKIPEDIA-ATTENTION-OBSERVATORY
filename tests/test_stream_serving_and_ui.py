@@ -403,3 +403,18 @@ def test_dashboard_handles_connection_failure_before_query(monkeypatch):
     for lookup in (dash.get_active_publication, dash.get_active_stream_publication):
         state = lookup()
         assert state.status == "error" and state.error_kind == "connection_error"
+
+
+def test_refresh_renders_selected_stream_in_current_pass(monkeypatch):
+    dash = _import_with_stubs("serving.dashboard", _make_dashboard_stubs())
+    monkeypatch.setattr(dash, "st", _make_dashboard_stubs()["streamlit"])
+    events = []
+    monkeypatch.setattr(dash.st, "button", lambda *args, **kwargs: True)
+    monkeypatch.setattr(dash.st.cache_data, "clear", lambda: events.append("clear"))
+    monkeypatch.setattr(dash.st, "rerun", lambda: events.append("extra rerun"))
+    monkeypatch.setattr(dash.st.sidebar, "radio", lambda *args, **kwargs: dash.SOURCE_MODE_STREAM)
+    monkeypatch.setattr(dash, "_render_streaming_replay_mode", lambda: events.append("stream"))
+
+    dash.main()
+
+    assert events == ["clear", "stream"]
