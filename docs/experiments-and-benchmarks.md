@@ -4,7 +4,7 @@
 
 ---
 
-All cloud experiments and Phase C–F gates below were executed on **Run ID `k3s-linode-20261213T021810Z`** ([run evidence](cloud-final/)).
+All cloud experiments and Phase C–F gates below were executed on **Run ID `k3s-linode-final`** ([run evidence](cloud-final/)).
 
 ## 1. Benchmark Protocol (`§7.1`)
 
@@ -16,7 +16,7 @@ All cloud experiments and Phase C–F gates below were executed on **Run ID `k3s
 
 ## 2. E01 — Raw vs Preaggregated OLAP Serving (`F13`, `Q02`)
 
-**Script:** [benchmark_raw_vs_preagg.py](../serving/benchmark_raw_vs_preagg.py) on `2026-11-01` (`24` raw S3 `.gz` files vs pinned ClickHouse generation `gen-20261213T083550Z-8410b0`, `pub_g_20261213T083550_8410b0_`, `198,983,882` daily rows, [e01_raw_vs_preagg.md](cloud-final/e01_raw_vs_preagg.md)):
+**Script:** [benchmark_raw_vs_preagg.py](../serving/benchmark_raw_vs_preagg.py) on `2026-11-01` (`24` raw S3 `.gz` files vs pinned ClickHouse generation `gen-8410b0`, `pub_g_8410b0_`, `198,983,882` daily rows, [e01_raw_vs_preagg.md](cloud-final/e01_raw_vs_preagg.md)):
 
 | Query | Equivalence | Raw Cold (ms) | Raw Warm (ms) | CH Cold (ms) | CH Warm (ms) | Warm Speedup |
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: |
@@ -42,7 +42,7 @@ All cloud experiments and Phase C–F gates below were executed on **Run ID `k3s
 | `day_lang` | `days(event_hour), language` | `13` | `1,181.66 MiB` | **`14.14 MiB`** (`3` files) | **`98.8%`** | `5,862.0 ms` | **`2,602.4 ms`** | **`237 s`** |
 | `day_only` | `days(event_hour)` | `11` | `1,185.04 MiB` | `1,185.04 MiB` (`11` files) | `0.0%` | **`5,242.7 ms`** | `3,082.1 ms` | `239 s` |
 
-- **Analysis:** Sub-partitioning by `language` eliminates **`98.8%` of scanned `vi` bytes** (`14.14 MiB` vs `1,185.04 MiB`) and reduces full-scan `Q2` median latency (`2,602.4` vs `3,082.1 ms`). On object storage with only `3` files vs `11` files across a `3`-day `vi` slice, metadata/open latency dominates over byte transfer (`5,862.0` vs `5,242.7 ms`), whereas at month/year scale `98.8%` S3 GET/egress reduction makes `day_lang` strictly superior for cost and large selective scans.
+- **Analysis:** Partitioning by language reduced planned VI reads by 98.8% (14.14 versus 1,185.04 MiB). Median VI latency rose from 5,242.7 to 5,862.0 ms. Full-scan latency fell from 3,082.1 to 2,602.4 ms. File opening, planning and parallelism may affect timings. This three-day trial did not measure transfer charges or establish a preferred layout at annual scale.
 
 ![E02 Storage Layout](./charts/e02_storage_layout.png)
 
@@ -58,12 +58,12 @@ All cloud experiments and Phase C–F gates below were executed on **Run ID `k3s
 | `2` | `8` | `32` | `116 / 111 / 111` | `111 s` | `1.180x` | `0.590` |
 | `4` | `16` | `32` | `107 / 102 / 105` | **`105 s`** | **`1.248x`** | **`0.312`** |
 
-- **Interpretation:** Fixing `shuffle_partitions=32` isolates worker parallelism cleanly. Scaling from `4` -> `16` vCPUs yields sub-linear speedup (`1.248x`) because non-splittable `.gz` input decompression (`8` hourly files across `8h`), JVM/S3A initialization, and Iceberg v2 single-commit coordination cap strong scaling on modest 8-hour slices.
+- **Interpretation:** With 32 shuffle partitions and fixed input, scaling from 4 to 16 vCPUs yielded 1.248× speedup. Eight gzip inputs limit read parallelism. Startup, shuffle and Iceberg commit work could also contribute. These trials did not isolate their individual costs.
 - **E06 Multi-Volume Scaling (`4` Workers, `16` executor vCPUs — [volume_scaling_with_bytes.csv](cloud-final/volume_scaling_with_bytes.csv)):**
   - `6h` (`2026-11-01T00..05`): **`82 s`** | `10,663,986` selected raw -> `10,325,697` written (`86,294,416 B` comp / `309,684,417 B` uncomp).
   - `1d` (`2026-11-01T00..23`): **`144 s`** | `44,943,859` selected raw -> `43,407,317` written (`363,511,206 B` comp / `1,304,410,985 B` uncomp).
   - `3d` (`2026-11-01T00..11-03T23`): **`266 s`** | `138,512,693` selected raw -> `133,827,583` written (`1,120,632,072 B` comp / `4,012,330,299 B` uncomp).
-  - Across `6h -> 72h`, **`12.99×`** more selected raw rows (`12.96×` uncompressed bytes) ran in **`3.24×`** elapsed time (`82s -> 266s`), amortizing fixed Spark/Iceberg startup overhead.
+  - Across `6h -> 72h`, **`12.99×`** more selected raw rows (`12.96×` uncompressed bytes) ran in **`3.24×`** elapsed time (`82s -> 266s`), consistent with amortizing fixed overhead. There was one run per volume.
 
 ![E03 Batch Scale-Out](./charts/e03_batch_scaleout.png)
 ![E06 Volume Scaling](./charts/e06_volume_scaling.png)
@@ -83,7 +83,7 @@ All cloud experiments and Phase C–F gates below were executed on **Run ID `k3s
 | `aqe_on_p64` | True | `64` | `84,366.56` | `1,709.84` | True |
 | `aqe_on_p200` | True | `200` | `87,389.08` | `3,413.14` | True |
 
-- **Findings:** **`aqe_on_p16`** achieved the lowest median latency (**`78,261.85 ms`**) and lowest variance (**`1,301.98 ms`** vs `4,829.54 ms` worst-case un-tuned). Pairing AQE with `16` partitions avoids scheduling excessive small S3 tasks.
+- **Findings:** **`aqe_on_p16`** achieved the lowest median latency (**`78,261.85 ms`**) and lowest standard deviation (**`1,301.98 ms`** vs `4,829.54 ms` worst-case un-tuned). Reduced scheduling overhead is one possible explanation. At 200 partitions AQE increased median time.
 - **O01 / O02 Maintenance & Event Logs:** `41` Spark applications were audited across all `4` hosts ([spark_event_logs_analysis.md](cloud-final/spark_event_logs_analysis.md)); [iceberg_maintenance.md](cloud-final/iceberg_maintenance.md) verified dry-run file compaction and `24`-snapshot retention plans across all 5 Iceberg tables.
 
 ![O02 O06 Compute Optimization](./charts/o02_o06_compute_optimization.png)
@@ -94,7 +94,11 @@ All cloud experiments and Phase C–F gates below were executed on **Run ID `k3s
 
 **Files:** [e04_stages_meta.jsonl](cloud-final/e04_stages_meta.jsonl), [e04_distributed_lag.jsonl](cloud-final/e04_distributed_lag.jsonl), [e04_low_250.json](cloud-final/e04_low_250.json), [e04_mid_800.json](cloud-final/e04_mid_800.json), [e04_over_3000.json](cloud-final/e04_over_3000.json).
 
-The runner estimates backlog from Kafka high watermarks minus cumulative Spark input rows across 161 samples. Input rows approximate progress. Confirm durable offsets from checkpoints before making claims about committed records. The current runner specifies a 15-second trigger for E04. The report cites 10 seconds, and the saved stage metadata does not resolve this difference.
+The [21 Spark warnings](cloud-final/e04_trigger.txt) confirm a **15 s trigger** in the measured E04 run. The runner uses 10 s for the separate parity test. The [batch extract](cloud-final/e04_progress.csv) records input rows, trigger duration, summed source end offsets and whether Spark logged a checkpoint commit rename for each batch. Both extracts come from the distributed stream_e04_sustained.log with run identifiers removed.
+
+The observer took 161 samples. Its committed field counts cumulative Spark input rows. Subtracting that proxy from summed Kafka high watermarks estimates backlog. At the last sample before each watermark plateau the estimates were 18,824, 75,794 and 284,058. The first samples at plateau showed 10,024, 47,339 and 300,011. Sampling is asynchronous. Source hours were respectively 00, 01 and 02 UTC on 1 November.
+
+At the final cutoff, 505,003 minus 444,943 equals 60,060. Batch 20 confirms that end-offset sum and a logged commit rename. Batch 21 subsequently reached 474,936. No independent checkpoint restore was performed. The residual at cutoff cannot be counted as lost data.
 
 | Stage | Target Rate | Replay Window | Delivered Events | Samples | Peak Backlog | Final Estimated Backlog |
 | :--- | ---: | ---: | ---: | ---: | ---: | :---: |
@@ -112,12 +116,15 @@ The two lower rates cleared their queues after arrivals stopped. At 3,000 events
 
 - **Unsampled Distributed `P08` Parity (`2026-11-01T00`, [distributed_batch_stream_parity.json](cloud-final/distributed_batch_stream_parity.json)):**
   - Full-outer join between batch Spark Silver and distributed streaming Iceberg (`lakehouse.streaming.parity_v2_pageviews`) matched **`1,797,378 / 1,797,378` keys**, **`8,330,501 == 8,330,501` views**, `0` missing/extra/mismatches/duplicates (**`exact_parity = true`**).
-- **Isolated `E05` Fault Trials (`10,000` distinct keys / `21,694` views each):**
-  - **1. Worker Pod Kill (`worker`, [e05_worker_verify.md](cloud-final/e05_worker_verify.md)):** **PASS** in **`131.00 s`** (`10,000/10,000` keys, `21,694 == 21,694` views, `0` dupes, `0` mismatches, checkpoints `[0, 1]`).
-  - **2. Driver Restart (`driver`, [e05_driver_verify.md](cloud-final/e05_driver_verify.md)):** **PASS** in **`137.00 s`** (`10,000/10,000` keys, `21,694 == 21,694` views, `0` dupes, `0` mismatches, checkpoints `[0, 1, 2]`).
-  - **3. Kafka Broker Kill (`broker`, `RF=1 emptyDir`, [e05_broker_verify.md](cloud-final/e05_broker_verify.md)):** The observation ended after **`42.00 s`**, but because the single broker used ephemeral `emptyDir` (`RF=1`), un-replicated topic partitions were lost and the Spark sink committed **`0` rows (`verify_rc = 1`)**. This empirically demonstrates why durable PVCs and multi-broker `RF >= 3` are mandatory for broker HA.
+- **Recovery criterion.** Measure from the injection timestamp to the first logged Spark checkpoint commit whose source end offsets cover the entire replay, including its completion marker. The subsequent table comparison verifies the final result. The logs have one-second resolution and do not measure UI availability. The verifier field labelled “Measured Recovery Seconds” records the polling window.
+- **Isolated `E05` Fault Trials (`10,000` distinct keys / `21,694` views each — [e05_progress.csv](cloud-final/e05_progress.csv)):**
+  - **1. Worker Pod Kill (`worker`, [e05_worker_verify.md](cloud-final/e05_worker_verify.md)):** After executor loss at `0 s` and replacement registration at `+4 s`, Spark committed checkpoint `commits/0` at **`+58 s`** (`704` source offsets advanced versus `950` reported input rows) and reached its **first complete recovery commit (`commits/1`)** at **`+129 s`** (`±1 s`; `pageviews` metadata `v2` committed at `+104 s`, final `journal` commit at `+127 s`, polling ended at `131.00 s`). Reconciles `10,001` Kafka records (`10,000` data + `1` completion marker, `10,000/10,000` keys, `21,694 == 21,694` views, `0` dupes, `maxOffsetsBehindLatest = 0`, checkpoints `[0, 1]`).
+  - **2. Driver Restart (`driver`, [e05_driver_verify.md](cloud-final/e05_driver_verify.md)):** Restarted driver loaded pre-fault `OffsetSeqLog [0]` (`offsets/0` written at `-7 s`), committed `commits/0` at **`+57 s`**, and reached its **first complete recovery commit (`commits/1`)** at **`+135 s`** (`±1 s`; `pageviews` metadata `v2` committed at `+109 s`, `journal` `v3` at `+133 s`, polling ended at `137.00 s`; an idle stop trigger wrote `commits/2` with `0` new rows at `+140 s`, explaining checkpoint IDs `[0, 1, 2]` alongside data `batchId` `1..1`). Reconciles `10,001` Kafka records (`10,000` data + `1` completion marker, `10,000/10,000` keys, `21,694 == 21,694` views, `0` dupes).
+  - **3. Kafka Broker Kill (`broker`, `RF=1 emptyDir`, [e05_broker_verify.md](cloud-final/e05_broker_verify.md)):** `commits/0` completed at `+7 s` with `0` records (`offsets/0` at `-5 s`) and observation ended after **`42.00 s`**, but because the single broker used ephemeral `emptyDir` (`RF=1`), un-replicated topic partitions were lost and the Spark sink committed **`0` rows (`verify_rc = 1`)**. The only target hour was missing. A replicated durable broker configuration was not tested. For repeatable operation, [infra/k8s/kafka.yaml](../infra/k8s/kafka.yaml) now mounts a `local-path` PVC (`kafka-data`) for pod replacement, while keeping the `emptyDir` trial as historical baseline and noting single-node PVC still leaves node/disk loss outside recovery scope.
 
-The worker and driver checks each cover one UTC hour. The reported intervals run from fault injection to the end of observation. The verifier lists matching checkpoint IDs for these trials, although the runner disables strict offset/commit equality.
+The worker and driver checks each cover one sampled UTC hour (`10,000` keys). Independent log evidence in [e05_progress.csv](cloud-final/e05_progress.csv) matches the producer replay manifests (`10,000` records + `1` completion marker = `10,001`, `21,694` views), per-batch 12-partition Spark `endOffset` sums (`704 -> 10,001` and `0 -> 10,001`) with logged `offsets/N` + `commits/N` renames, and post-run S3 checkpoint listings and Iceberg reconciliation (`[0, 1] == [0, 1]` and `[0, 1, 2] == [0, 1, 2]`), although the runner passed `--skip-checkpoint-parity` and raw S3 checkpoint file contents were not archived separately before cluster teardown.
+
+The [worker](cloud-final/e05_worker_recovery.json), [driver](cloud-final/e05_driver_recovery.json) and [broker](cloud-final/e05_broker_recovery.json) records set fault time to zero. Restart markers are 6, 15 and 12 seconds respectively; they mark Kubernetes pod/driver restart orchestration rather than application readiness, whereas [e05_progress.csv](cloud-final/e05_progress.csv) gives the first complete checkpoint commits at `+129 s` and `+135 s` (`±1 s` on the controller clock). The current script waits 45 seconds for the broker case, longer than the archived 42-second trial, and cannot reconstruct that negative trial (`0` rows).
 
 ![E05 Fault Recovery](./charts/e05_recovery.png)
 
@@ -125,7 +132,7 @@ The worker and driver checks each cover one UTC hour. The reported intervals run
 
 ## 8. Q04 — Full 30-Day ClickHouse SQL Query Suite (`en` & `vi`)
 
-**Suite:** [serving/queries/*.sql](../serving/queries/) executed over `2026-11-01..2026-11-30` on `gen-20261213T083550Z-8410b0` ([query_suite_en.json](cloud-final/query_suite_en.json), [query_suite_vi.json](cloud-final/query_suite_vi.json)):
+**Suite:** [serving/queries/*.sql](../serving/queries/) executed over `2026-11-01..2026-11-30` on `gen-8410b0` ([query_suite_en.json](cloud-final/query_suite_en.json), [query_suite_vi.json](cloud-final/query_suite_vi.json)):
 
 | Query | Description | `en` Cold / Warm Med (ms) | `vi` Cold / Warm Med (ms) | `en` Read Rows / Bytes |
 | :--- | :--- | ---: | ---: | ---: |

@@ -2,8 +2,8 @@
   "target_date": "2026-11-01",
   "language": "en",
   "database": "wiki_obs",
-  "generation_id": "gen-20261213T083550Z-8410b0",
-  "table_prefix": "pub_g_20261213T083550_8410b0_",
+  "generation_id": "gen-8410b0",
+  "table_prefix": "pub_g_8410b0_",
   "mode": "all",
   "raw_vs_preagg": [
     {
@@ -53,8 +53,8 @@
     "build_refresh_seconds": null,
     "speedup": 8.775,
     "storage_stats": {
-      "detail_table": "pub_g_20261213T083550_8410b0_gold_pageviews_daily",
-      "preagg_table": "pub_g_20261213T083550_8410b0_daily_traffic_summary",
+      "detail_table": "pub_g_8410b0_gold_pageviews_daily",
+      "preagg_table": "pub_g_8410b0_daily_traffic_summary",
       "detail_rows": 198983882,
       "detail_bytes": 4845497031,
       "preagg_rows": 60,

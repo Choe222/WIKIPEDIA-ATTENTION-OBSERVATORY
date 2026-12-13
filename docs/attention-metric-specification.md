@@ -40,7 +40,7 @@ A week of history covers daily cycles. The 24-observation minimum limits cold st
 
 ## 3. Historical burst demonstration
 
-Open the [archived dashboard](cloud-final/ui/archive_bursts.png) and compare the following [Gold observations](cloud-final/a06_historical_bursts.json). Elapsed duration includes tolerated gaps and can grow at later observations. Recurrence indicates repeated episodes within the lookback window.
+Open the [archived dashboard](cloud-final/ui/archive_bursts.pdf) and compare the following [Gold observations](cloud-final/a06_historical_bursts.json). Elapsed duration includes tolerated gaps and can grow at later observations. Recurrence indicates repeated episodes within the lookback window.
 
 | UTC in November 2026 | English article | Views | Baseline | Growth | Elapsed hours | Episodes | Label |
 |---|---|---:|---:|---:|---:|---:|---|
@@ -60,3 +60,13 @@ The [EN](cloud-final/query_suite_en.json) and [VI](cloud-final/query_suite_vi.js
 | VI | Saturday, 1.36M views | 6.98% | 11.61% | 24.90% | 59.98% |
 
 Q03 shows higher concentration among the first 1,000 pages in VI. The ranking reverses for the top percentile because the editions contain very different numbers of pages (16.07M EN and 1.42M VI). The weekly results describe this month only.
+
+## Interpreting the November results
+
+![Daily traffic and top-page shares](charts/attention.png)
+
+Rebuild with [plot_attention.py](../scripts/plot_attention.py) using Matplotlib. Q02 and Q05 contain identical cross-edition rows in both exports. Use one copy. Q05 peaks at 109.26 in EN on 4 November and 189.69 in VI on 7 November. VI's remaining three Saturdays average 1,091,939 views, below Monday's 1,136,987. Summing mobile counts before dividing by monthly traffic gives 68.64% EN and 63.77% VI.
+
+Q06 hourly maxima are Main_Page (419,618) and Lê Quốc Phong (6,094). Q01 daily maxima are Main_Page (4,611,618) and Trang Chính (62,426). Q04's 397 EN sustained hours span 100 episodes. Labels may change within an episode.
+
+M0 remains the published detector. For 84 observations of 15 and 84 of 25 the deviation floor gives a score of 48 for 500. Replacing the oldest 15 by 500 raises the population deviation to 37.255. The next 120 scores only 2.607. Two consecutive missed hours can fragment a continuing episode. Delayed Mean–STD and Median–IQR are untested alternatives.

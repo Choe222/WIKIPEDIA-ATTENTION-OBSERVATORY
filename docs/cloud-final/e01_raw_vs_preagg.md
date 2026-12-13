@@ -1,7 +1,7 @@
-2026-12-13 08:40:28,770 INFO Pinned ClickHouse generation=gen-20261213T083550Z-8410b0 table_prefix='pub_g_20261213T083550_8410b0_'
-2026-12-13 08:40:28,782 INFO Found credentials in environment variables.
-2026-12-13 08:40:28,931 INFO Found endpoint for s3 via: environment_service.
-2026-12-13 08:40:29,089 INFO Benchmarking date=2026-11-01 with 24 raw hourly file(s), runs=3
+INFO Pinned ClickHouse generation=gen-8410b0 table_prefix='pub_g_8410b0_'
+INFO Found credentials in environment variables.
+INFO Found endpoint for s3 via: environment_service.
+INFO Benchmarking date=2026-11-01 with 24 raw hourly file(s), runs=3
 
 > Note: Total speedup reflects combined engine (Python gzip vs ClickHouse C++ columnar), network I/O (S3 vs local), storage format, and preaggregation — with verified semantic equivalence.
 
