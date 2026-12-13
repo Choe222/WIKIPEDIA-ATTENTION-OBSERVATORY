@@ -8,6 +8,19 @@ The pipeline preserves Wikimedia hourly archives in object storage. Spark builds
 
 **Start here** · [Technical report](reports/technical-report.pdf) · [Slides](reports/main.pdf)
 
+## System architecture
+
+[![Hourly Wikimedia archives feed Spark batch processing and Kafka replay. Each path publishes separate Iceberg and ClickHouse tables for Streamlit.](docs/architecture/Logical_Architecture.png)](docs/architecture/Logical_Architecture.pdf)
+
+<details>
+<summary>View the four-node Kubernetes deployment</summary>
+
+[![Four k3s hosts each run a Spark worker. The controller also hosts the Spark master and client driver. All four hosts share object storage.](docs/architecture/Deployment_Architecture.png)](docs/architecture/Deployment_Architecture.pdf)
+
+</details>
+
+[Architecture decisions and recovery boundaries](docs/architecture.md)
+
 ## Quick start
 
 From a fresh checkout, run the host checks on Linux with Python 3.10+ and Git. These tests use fixtures. They require neither a cloud account nor a dataset download.
