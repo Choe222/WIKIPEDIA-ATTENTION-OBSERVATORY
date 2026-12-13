@@ -94,13 +94,29 @@ def run_offline_preflight(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
     )
     add("watchdog_and_iam_policies", iam_ok, "watchdog lambda/tf and scoped IAM templates present")
 
-    # 6. Tracked files contain no secrets/state/excluded temporary artifacts
-    tracked = subprocess.run(
-        ["git", "ls-files"], cwd=str(repo_root), capture_output=True, text=True, check=True
-    ).stdout.splitlines()
+    # 6. Tracked (or exported non-Git archive) files contain no secrets/state/excluded temporary artifacts
+    is_git = subprocess.run(
+        ["git", "rev-parse", "--is-inside-work-tree"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+    )
+    if is_git.returncode == 0 and is_git.stdout.strip() == "true":
+        tracked = subprocess.run(
+            ["git", "ls-files"], cwd=str(repo_root), capture_output=True, text=True, check=True
+        ).stdout.splitlines()
+    else:
+        skip_dirs = {".venv", "__pycache__", ".pytest_cache", ".ruff_cache"}
+        tracked = [
+            p.relative_to(repo_root).as_posix()
+            for p in repo_root.rglob("*")
+            if p.is_file() and not any(part in skip_dirs for part in p.relative_to(repo_root).parts)
+        ]
     excluded_files = {
         ".env",
+        "FINAL_HANDOFF.md",
         "task.md",
+        "diff.md",
         "reports/presentation/SPEAKER_NOTES.md",
         "docs/cloud-final/cost_ledger.json",
         "agent_prompt.md",

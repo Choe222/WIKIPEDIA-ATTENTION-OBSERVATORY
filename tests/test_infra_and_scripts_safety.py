@@ -1042,28 +1042,46 @@ def test_r5_excluded_reference_files_never_tracked_or_staged():
         "somenote.md",
         "somenotes.md",
         "architecture.pdf",
+        "FINAL_HANDOFF.md",
         "task.md",
+        "diff.md",
         "agent_prompt.md",
         "BDSP_6_Project_Topics_2026.pdf",
         "wikipedia_attention_observatory.md",
     }
 
-    tracked = subprocess.run(
-        ["git", "ls-files"], cwd=str(REPO_ROOT), capture_output=True, text=True, check=True
-    ).stdout.splitlines()
-    staged = subprocess.run(
-        ["git", "diff", "--cached", "--name-only"],
+    is_git = subprocess.run(
+        ["git", "rev-parse", "--is-inside-work-tree"],
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
-        check=True,
-    ).stdout.splitlines()
+    )
+    if is_git.returncode == 0 and is_git.stdout.strip() == "true":
+        tracked = subprocess.run(
+            ["git", "ls-files"], cwd=str(REPO_ROOT), capture_output=True, text=True, check=True
+        ).stdout.splitlines()
+        staged = subprocess.run(
+            ["git", "diff", "--cached", "--name-only"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.splitlines()
+        check_sets = (("tracked", tracked), ("staged", staged))
+    else:
+        skip_dirs = {".venv", "__pycache__", ".pytest_cache", ".ruff_cache"}
+        exported = [
+            p.relative_to(REPO_ROOT).as_posix()
+            for p in REPO_ROOT.rglob("*")
+            if p.is_file() and not any(part in skip_dirs for part in p.relative_to(REPO_ROOT).parts)
+        ]
+        check_sets = (("exported", exported),)
 
-    for label, paths in (("tracked", tracked), ("staged", staged)):
+    for label, paths in check_sets:
         for p in paths:
-            assert p not in excluded_exact, f"Forbidden R5 file {p} is {label} in Git"
+            assert p not in excluded_exact, f"Forbidden R5 file {p} is {label}"
             assert not p.startswith((".agent/", ".agents/", "results/")), (
-                f"Forbidden R5 internal path {p} is {label} in Git"
+                f"Forbidden R5 internal path {p} is {label}"
             )
 
 

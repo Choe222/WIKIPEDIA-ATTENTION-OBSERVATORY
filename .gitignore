@@ -27,7 +27,14 @@ results/
 *.gz
 *.parquet
 *.csv
-!docs/cloud-final/*.csv
+!docs/cloud-final/batch_scaleout_fixed_shuffle.csv
+!docs/cloud-final/compute_optimization.csv
+!docs/cloud-final/e04_progress.csv
+!docs/cloud-final/e05_progress.csv
+!docs/cloud-final/sensitivity_168h_en.csv
+!docs/cloud-final/sensitivity_168h_vi.csv
+!docs/cloud-final/volume_scaling_with_bytes.csv
+!docs/acceptance/refresh.csv
 
 # Personal workspace and review material
 /.agent/
@@ -40,13 +47,25 @@ results/
 .DS_Store
 *.local
 *.local.*
+.coverage
+.coverage.*
+htmlcov/
+.ipynb_checkpoints/
+node_modules/
+*.swp
+*~
+/FINAL_HANDOFF.md
+/plan.md
+/BDSP_PROJECT5_AUDIT.md
+/CODE_FILE_ROLES.md
 /task.md
 /agent_prompt.md
 /agent_completion_plan.md
 /diff.md
 /BDSP_6_Project_Topics_2026.pdf
-/reports/presentation/SPEAKER_NOTES.md
 /PRESENTATION_SOURCE.zip
+/BDSP_before_cleanup.zip
+/docs/charts/charts_manifest.json
 
 # Local credentials, account reports and cluster state
 !.env.example
@@ -60,10 +79,17 @@ cost_ledger.json
 budget_ledger.json
 wiki_obs_linode_cluster.json
 *.tfplan
+*.tfvars.json.lock
 *.tfvars.json
 
 # Build intermediates. Keep the report, presentation and experiment evidence.
 *.aux
+*.vrb
+*.xdv
+*.bcf
+*.run.xml
+/reports/**/*.out
+/reports/*.out
 *.nav
 *.snm
 *.toc
@@ -73,3 +99,6 @@ wiki_obs_linode_cluster.json
 *.log
 !docs/cloud-final/container_tests.log
 !docs/acceptance/progress.log
+/reports/presentation/
+/reports/main.tex
+/reports/technical-report.tex
