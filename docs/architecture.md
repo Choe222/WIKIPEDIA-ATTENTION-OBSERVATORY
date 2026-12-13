@@ -1,6 +1,6 @@
 # k3s Architecture — Wikipedia Attention Observatory
 
-> **Covers:** `G01–G04`, `AR01–AR03`, `P04`, `F03` | Verified on **4-node Kubernetes (`k3s v1.37.3+k3s1`)** on Akamai Cloud / Linode (`sg-sin-2`, `RUN_ID=k3s-linode-20261213T021810Z`, `24 vCPU / 64 GiB RAM`), S3-portable via [processing/common/s3a.py](../processing/common/s3a.py) (prior AWS `k3s-m7i` `8 vCPU` baseline archived).
+> **Covers:** `G01–G04`, `AR01–AR03`, `P04`, `F03` | Verified on **4-node Kubernetes (`k3s v1.37.3+k3s1`)** on Akamai Cloud / Linode (`sg-sin-2`, `RUN_ID=k3s-linode-final`, `24 vCPU / 64 GiB RAM`), S3-portable via [processing/common/s3a.py](../processing/common/s3a.py) (prior AWS `k3s-m7i` `8 vCPU` baseline archived).
 
 ---
 
@@ -15,7 +15,7 @@
 
 1. **Raw Ingestion Failure:** [ingest_pageviews.py](../ingestion/ingest_pageviews.py) writes selected-domain recompressed objects by UTC hour key (`year=/month=/day=/hour=`), preserves immutable `raw/originals/` (`888/888` hours), records SHA-256 + byte size into `ingest_manifest.json`, and distinguishes HTTP `404` missing hours from transient HTTP retries (`MAX_RETRIES`, exponential backoff).
 2. **Batch Processing Failure (`Silver` / `Gold`):** [silver_pageviews.py](../processing/spark/jobs/silver_pageviews.py) retries Iceberg concurrency conflicts and uses bounded chunk windows (`8d` Silver, `5d` Gold) committed via Apache Iceberg v2 snapshots (`HadoopCatalog` on S3A over AWS S3 or Linode Object Storage). Failed chunks re-run without corrupting committed partitions.
-3. **Distributed Worker / Driver Crash (`Streaming`):** `Kafka` offsets and RocksDB/state store checkpoints persist on durable S3-compatible object storage. When Kubernetes deletes a worker pod (`E05` fault injection, **`131s`**) or restarts the driver (**`137s`**), `spark-submit` resumes from S3 checkpoint and merges idempotently into Iceberg streaming tables (`10,000 == 10,000` keys, `21,694` views, `0` duplicates verified). Conversely, deleting the ephemeral `RF=1 emptyDir` Kafka broker pod restarted the pod in `42s` with `0` committed rows (`verify_rc=1`), proving stateful PVCs + `RF >= 3` are required for broker HA.
+3. **Streaming recovery.** Durable checkpoints preserve Spark progress. Worker and driver trials matched 10,000 keys and 21,694 views at observation end. The single ephemeral broker lost the input. See [fault windows](experiments-and-benchmarks.md).
 4. **Serving Publication & Rollback (`ClickHouse`):** [load_clickhouse.py](../serving/load_clickhouse.py) enforces strict manifest validation (`--require-manifest`), builds an isolated generation prefix (`pub_g_<ts>_<hash>_*` / `stream_pub_sg_*`), swaps partitions atomically via staging tables, validates manifest cutoff & snapshot lineage, and updates `publication_log` + S3 `active_pins.json`. [migrations.py](../serving/migrations.py) supports `--rollback-backup-tag`.
 5. **Double-Counting Prevention (`Batch` vs `Stream`):** [init.sql](../serving/clickhouse/init.sql) isolates `gold_*` / `publication_log` (`source_mode='Historical batch'`) from `stream_*` / `stream_publication_log` (`source_mode='Streaming replay'`), keyed by `cutoff_hour` boundaries.
 
@@ -38,9 +38,9 @@ s3://<BUCKET>/
 ```
 
 - **Why Object Storage + Iceberg (`days, language`):** Decouples durable lakehouse state from ephemeral compute nodes (`0` remaining Linodes after teardown stops hourly compute charges cleanly while retaining the lakehouse), while `language` sub-partitioning reduces planned bytes for selective `vi` queries by **`98.8%`** (`E02`: `14.14 MiB` vs `1,185.04 MiB`).
-- **Why Separate `gold_*` and `stream_*` + `daily_traffic_summary`:** Isolates historical batch (`gen-20261213T083550Z-8410b0`) from provisional streaming generations (`sgen-20261213T084024Z-aeb598`) and serves summary dashboards in `5.05–11.17 ms` at `0.0005%` (`5e-06`) storage overhead (`E01`).
+- **Why Separate `gold_*` and `stream_*` + `daily_traffic_summary`:** Isolates historical batch (`gen-8410b0`) from provisional streaming generations (`sgen-aeb598`) and serves summary dashboards in `5.05–11.17 ms` at `0.0005%` (`5e-06`) storage overhead (`E01`).
 
-| Layer / Table | Storage & Format | Partition Strategy / Ordering | Exact Grain | Verified Scale (`k3s-linode-20261213T021810Z`) |
+| Layer / Table | Storage & Format | Partition Strategy / Ordering | Exact Grain | Verified Scale (`k3s-linode-final`) |
 | :--- | :--- | :--- | :--- | :--- |
 | **Bronze (`raw/pageviews/`)** | S3-compatible `.gz` space-delimited dumps | `year=/month=/day=/hour=` | Selected-domain raw line | `888` files, **`13.189 GiB`** compressed (`14,161,193,395 B`); **`888/888` `originals/` (`41.32 GB`)** |
 | **Silver (`lakehouse.silver.pageviews_hourly`)** | Iceberg v2 Parquet + ZSTD | `days(event_hour)`, `language` (verified in E02: `98.8%` `vi` scan savings) | `(event_hour, language, platform, page_title)` | `888` UTC hours (`2026-10-25T00..2026-11-30T23`), **`1,682,280,071` rows (`corrupt_rows=0`)** |
@@ -49,7 +49,7 @@ s3://<BUCKET>/
 | **Gold (`gold.hourly_traffic_summary`)** | Iceberg v2 + ClickHouse `MergeTree` | `PARTITION BY event_date ORDER BY (event_date, language, event_hour)` | `(event_hour, language)` | **`1,440`** rows (`30d × 24h × 2 langs`, `5.516B` views) |
 | **Gold (`gold.pageviews_hourly_top`)** | Iceberg v2 + ClickHouse `MergeTree` | `ORDER BY (language, event_date, event_hour, hourly_rank, page_title)` | Top-50 `(event_hour, language, page_title)` | **`72,000`** rows |
 | **Gold (`gold.attention_bursts`)** | Iceberg v2 + ClickHouse `MergeTree` | `ORDER BY (language, attention_type, event_date, event_hour, page_title)` | `(event_hour, language, page_title)` burst rows | **`532,219`** burst-hour rows |
-| **Streaming (`stream_*`)** | Iceberg v2 `streaming.*` + ClickHouse `MergeTree` | Event-time windowed (`60 min` / micro-batch `10s`) | `(event_hour, language, platform, page_title)` | **`1,797,378`** unsampled parity keys (`8,330,501` views, `0` diffs); **`10,000`** `E05` keys (`0` dupes) |
+| **Streaming (`stream_*`)** | Iceberg v2 `streaming.*` + ClickHouse `MergeTree` | Event-time windowed (`60 min` / trigger 10 s for parity, 15 s for E04, 5 s configured for E05) | `(event_hour, language, platform, page_title)` | **`1,797,378`** unsampled parity keys (`8,330,501` views, `0` diffs); **`10,000`** `E05` keys (`0` dupes) |
 
 ### Capacity Estimate (Measured on 37-Day Distributed Lakehouse)
 - **Raw ingestion & Object Storage footprint:** `~15.95 MB/hr` selected compressed average (`50.600 GB` selected uncompressed lines across `888` hours); total Linode Object Storage bucket usage across originals + Bronze + Silver/Gold/Streaming Iceberg v2 = **`76.5536 GB` (`4,924` objects, `$5.00/mo` base)**.
@@ -97,7 +97,7 @@ The single Kafka broker used ephemeral storage. The broker failure trial produce
 | Stream event sink | Versioned source-line identity; replay dedup and upsert | Zero duplicates verified only in 10,000-key E05 trial; Kafka delivery is at-least-once |
 | Stream aggregate | Same hourly grain as Silver; recompute/update affected keys | Event and aggregate table commits are not a cross-table ACID transaction |
 | Checkpoint → restart | Durable offsets and query progress per session | Requires retained Kafka offsets and compatible state/schema |
-| Gold → serving | Generation tables and activation pointer | `gen-20261213T083550Z-8410b0` enforces `--require-manifest` and pins all 4 snapshots |
+| Gold → serving | Generation tables and activation pointer | `gen-8410b0` enforces `--require-manifest` and pins all 4 snapshots |
 | Dashboard | Historical, replay & burst archive modes | Separate `gold_*` and `stream_*` tables; no additive union |
 
 **Why these components?** Spark reuses SQL/window/aggregation logic across large
@@ -113,5 +113,4 @@ For the Q&A, distinguish worker-node count, worker pod count, executor count and
 executor cores. In E03 on Linode, shuffle partitions stayed fixed (`p=32`) while scaling
 `1 -> 2 -> 4` workers (`4 -> 8 -> 16` vCPU). In E05, worker and driver failures recover
 to `10,000 == 10,000` keys via S3 checkpoints, whereas `RF=1 emptyDir` broker deletion
-restarts the pod (`42s`) with empty committed data — establishing persistent PVC +
-`RF >= 3` as a production HA prerequisite.
+left the sink empty at 42 seconds. Durable replicated storage remains to be tested.
