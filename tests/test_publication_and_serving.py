@@ -2135,6 +2135,292 @@ def test_diff_finding_b_conditional_publisher_lock_ownership():
     assert s3.delete_calls == 0
 
 
+def test_task_item1_verify_active_generation_ready_and_cli(monkeypatch):
+    loader = _import_loader()
+    ch = _StatefulFakeClickHouse()
+    db = "wiki_obs_ready"
+    loader.ensure_clickhouse_schema(ch, database=db)
+
+    # Empty ClickHouse (e.g., pod restarted before restore) must fail verification
+    with pytest.raises(RuntimeError, match="no COMMITTED active generation"):
+        loader.verify_active_generation_ready(ch, database=db)
+
+    monkeypatch.setattr(loader.clickhouse_connect, "get_client", lambda **_kw: ch)
+    assert loader.main(["--bucket", "bkt", "--database", db, "--verify-active-generation"]) == 1
+
+    # Commit a generation and verify all 5 tables pass
+    d = date(2026, 11, 16)
+    _make_generation_sync_mocks(monkeypatch, loader, _sample_day_payload(d, 150))
+    res = loader.publish_generation_atomically(
+        s3_client=_MemoryS3Pins(),
+        ch_client=ch,
+        bucket="bkt",
+        region="ap-southeast-2",
+        start_date=d,
+        end_date=d,
+        database=db,
+    )
+    verdict = loader.verify_active_generation_ready(ch, database=db)
+    assert verdict["status"] == "ready"
+    assert verdict["generation_id"] == res["generation_id"]
+    assert verdict["tables_verified"] == 5
+    assert loader.main(["--bucket", "bkt", "--database", db, "--verify-active-generation"]) == 0
+
+    # Dropping one generation table simulates incomplete state
+    ch.command(f"DROP TABLE IF EXISTS {db}.{res['table_prefix']}gold_attention_bursts")
+    assert loader.main(["--bucket", "bkt", "--database", db, "--verify-active-generation"]) == 1
+
+
+def test_task_item3_post_commit_pin_failure_isolated_and_reconcilable(monkeypatch):
+    loader = _import_loader()
+    migrations = _import_migrations()
+    ch = _StatefulFakeClickHouse()
+    db = "wiki_obs_pin_iso"
+    loader.ensure_clickhouse_schema(ch, database=db)
+
+    class _FailingPinS3(_MemoryS3Pins):
+        def __init__(self, fail_pins: bool = True) -> None:
+            super().__init__()
+            self.fail_pins = fail_pins
+
+        def put_object(self, Bucket: str, Key: str, Body: bytes, **kwargs):
+            if self.fail_pins and Key.endswith(("active_pins.json", "stream_active_pins.json")):
+                raise OSError("simulated S3 outage on pin write")
+            return super().put_object(Bucket=Bucket, Key=Key, Body=Body, **kwargs)
+
+    d = date(2026, 11, 16)
+    _make_generation_sync_mocks(monkeypatch, loader, _sample_day_payload(d, 300))
+    s3 = _FailingPinS3(fail_pins=True)
+
+    # Batch: pin write fails after ClickHouse commit, yet publish succeeds and dashboard reads new gen
+    res = loader.publish_generation_atomically(
+        s3_client=s3,
+        ch_client=ch,
+        bucket="bkt",
+        region="ap-southeast-2",
+        start_date=d,
+        end_date=d,
+        database=db,
+    )
+    assert res["status"] == "committed"
+    assert res["committed"] is True
+    assert res["post_commit_ok"] is False
+    assert res["pin_sync_status"] == "failed"
+    assert len(res["post_commit_warnings"]) == 1
+    active = migrations.resolve_active_generation(ch, database=db)
+    assert active is not None and active["generation_id"] == res["generation_id"]
+
+    # Reconcile pins via CLI without creating duplicate generation tables
+    tables_before = sorted(ch.tables[db].keys())
+    s3.fail_pins = False
+    monkeypatch.setattr(loader.boto3, "client", lambda *_a, **_kw: s3)
+    monkeypatch.setattr(loader.clickhouse_connect, "get_client", lambda **_kw: ch)
+    rc_pin = loader.main(["--bucket", "bkt", "--database", db, "--reconcile-pins"])
+    assert rc_pin == 0
+    assert sorted(ch.tables[db].keys()) == tables_before
+    pins_doc = json.loads(s3.objects[("bkt", "iceberg-warehouse/manifests/serving/active_pins.json")].decode())
+    assert [g["generation_id"] for g in pins_doc["retained_generations"]] == [res["generation_id"]]
+
+def test_task_item4_serialization_cutoff_monotonicity_and_tiebreaker(monkeypatch):
+    import threading
+    import time
+
+    loader = _import_loader()
+    migrations = _import_migrations()
+    assert loader.parse_args(["--bucket", "b", "--start-date", "2026-11-16", "--end-date", "2026-11-16", "--allow-rollback"]).allow_rollback is True
+    ch = _StatefulFakeClickHouse()
+    db = "wiki_obs_order"
+    loader.ensure_clickhouse_schema(ch, database=db)
+
+    d = date(2026, 11, 16)
+    _make_generation_sync_mocks(monkeypatch, loader, _sample_day_payload(d, 200))
+
+    def _manifest(run_id: str, cutoff_hour: str, snap_base: int) -> dict:
+        return {
+            "schema_version": 2,
+            "run_id": run_id,
+            "status": "COMMITTED",
+            "catalog_type": "hadoop",
+            "warehouse_root": "s3a://bkt/iceberg-warehouse",
+            "start_date": "2026-11-16",
+            "end_date": "2026-11-16",
+            "cutoff_hour": cutoff_hour,
+            "expected_hours": 24,
+            "available_hours": 20,
+            "coverage_status": "partial",
+            "publication_status": "provisional",
+            "tables": {
+                "pageviews_daily": {"snapshot_id": snap_base + 1},
+                "hourly_traffic_summary": {"snapshot_id": snap_base + 2},
+                "pageviews_hourly_top": {"snapshot_id": snap_base + 3},
+                "attention_bursts": {"snapshot_id": snap_base + 4},
+            },
+        }
+
+    # 1. Backwards cutoff_hour rejected BEFORE creating generation tables unless allow_rollback=True
+    res_new = loader.publish_generation_atomically(
+        s3_client=None,
+        ch_client=ch,
+        bucket="bkt",
+        region="ap-southeast-2",
+        start_date=d,
+        end_date=d,
+        database=db,
+        manifest=_manifest("run-18", "2026-11-16T18:00:00Z", 100),
+    )
+    cmds_before = len(ch.commands)
+    with pytest.raises(loader.StalePublicationError, match="backwards cutoff_hour"):
+        loader.publish_generation_atomically(
+            s3_client=None,
+            ch_client=ch,
+            bucket="bkt",
+            region="ap-southeast-2",
+            start_date=d,
+            end_date=d,
+            database=db,
+            manifest=_manifest("run-15-old", "2026-11-16T15:00:00Z", 200),
+        )
+    assert len(ch.commands) == cmds_before
+    assert migrations.resolve_active_generation(ch, database=db)["generation_id"] == res_new["generation_id"]
+
+    res_rb = loader.publish_generation_atomically(
+        s3_client=None,
+        ch_client=ch,
+        bucket="bkt",
+        region="ap-southeast-2",
+        start_date=d,
+        end_date=d,
+        database=db,
+        manifest=_manifest("run-15-restore", "2026-11-16T15:00:00Z", 200),
+        allow_rollback=True,
+    )
+    assert migrations.resolve_active_generation(ch, database=db)["generation_id"] == res_rb["generation_id"]
+
+    # 2. Tied published_at timestamps resolve deterministically by (generation_id DESC, run_id DESC)
+    db_tie = "wiki_obs_tie"
+    loader.ensure_clickhouse_schema(ch, database=db_tie)
+    tied_ts = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+    loader.record_publication(
+        ch_client=ch, database=db_tie, run_id="run-a", start_date=d, end_date=d,
+        snapshots={"pageviews_daily": 1}, generation_id="gen-a", table_prefix="pub_g_a_", published_at=tied_ts,
+    )
+    loader.record_publication(
+        ch_client=ch, database=db_tie, run_id="run-z", start_date=d, end_date=d,
+        snapshots={"pageviews_daily": 2}, generation_id="gen-z", table_prefix="pub_g_z_", published_at=tied_ts,
+    )
+    assert migrations.resolve_active_generation(ch, database=db_tie)["generation_id"] == "gen-z"
+
+    # 3. Two concurrent publishers serialize on DatabasePublisherLock
+    entered_first = threading.Event()
+    release_first = threading.Event()
+    orig_verify = loader._verify_generation_cross_table_totals
+    in_critical = []
+
+    def _tracked_verify(**kw):
+        in_critical.append(kw["table_prefix"])
+        if len(in_critical) == 1:
+            entered_first.set()
+            release_first.wait(timeout=5.0)
+        return orig_verify(**kw)
+
+    monkeypatch.setattr(loader, "_verify_generation_cross_table_totals", _tracked_verify)
+    results_thr = []
+    errors_thr = []
+
+    def _worker(run_id: str, cutoff: str):
+        try:
+            results_thr.append(
+                loader.publish_generation_atomically(
+                    s3_client=None,
+                    ch_client=ch,
+                    bucket="bkt",
+                    region="ap-southeast-2",
+                    start_date=d,
+                    end_date=d,
+                    database=db,
+                    manifest=_manifest(run_id, cutoff, 300),
+                )
+            )
+        except Exception as exc:
+            errors_thr.append(exc)
+
+    t1 = threading.Thread(target=_worker, args=("concurrent-19", "2026-11-16T19:00:00Z"))
+    t2 = threading.Thread(target=_worker, args=("concurrent-20", "2026-11-16T20:00:00Z"))
+    t1.start()
+    assert entered_first.wait(timeout=3.0)
+    t2.start()
+    time.sleep(0.1)
+    # Second publisher cannot enter load/verify while first holds DatabasePublisherLock
+    assert len(in_critical) == 1
+    release_first.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert not errors_thr
+    assert len(results_thr) == 2
+    assert results_thr[1]["published_at"] >= results_thr[0]["published_at"]
+
+
+def test_task_item6_gc_skips_already_dropped_tables_and_preserves_history():
+    loader = _import_loader()
+    ch = _StatefulFakeClickHouse()
+    db = "wiki_obs_gc_idempotent"
+    loader.ensure_clickhouse_schema(ch, database=db)
+
+    now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+    for i, mins in enumerate((5, 90)):
+        pref = f"pub_gi_{i}_"
+        for short in loader.GENERATION_TABLE_SHORTS:
+            ch.command(f"CREATE TABLE {db}.{pref}{short} AS {db}.{short}")
+        loader.record_publication(
+            ch_client=ch,
+            database=db,
+            run_id=f"run-gi-{i}",
+            start_date=date(2026, 11, 16),
+            end_date=date(2026, 11, 16),
+            snapshots={"pageviews_daily": 100 + i},
+            generation_id=f"gen-gi-{i}",
+            table_prefix=pref,
+            published_at=now - timedelta(minutes=mins),
+        )
+
+    dropped1 = loader.gc_old_generations(
+        ch_client=ch, database=db, retain_generations=1, gc_grace_seconds=3600, now_utc=now
+    )
+    assert dropped1 == ["pub_gi_1_"]
+    cmds_after_first = len(ch.commands)
+
+    # Second GC pass emits zero DROP TABLE commands while publication_log history remains intact
+    dropped2 = loader.gc_old_generations(
+        ch_client=ch, database=db, retain_generations=1, gc_grace_seconds=3600, now_utc=now
+    )
+    assert dropped2 == []
+    assert [c for c in ch.commands[cmds_after_first:] if c.startswith("DROP TABLE")] == []
+    assert len(ch.tables[db]["publication_log"]["rows"]) == 2
+
+    # Same idempotent behavior for gc_old_stream_generations
+    loader.ensure_stream_serving_schema(ch, database=db)
+    for i, mins in enumerate((5, 90)):
+        pref = f"stream_pub_gi_{i}_"
+        for short in loader.STREAM_GENERATION_TABLE_SHORTS:
+            ch.command(f"CREATE TABLE {db}.{pref}{short} AS {db}.{short}")
+        ch.insert(
+            f"{db}.stream_publication_log",
+            [[f"sr-{i}", "s1", f"sgen-gi-{i}", pref, now - timedelta(minutes=mins), "", "", "2026-11-16T16:00:00Z", "provisional", "full", 1, 1, 0, 0, 0, "", "COMMITTED", "{}"]],
+            column_names=["run_id", "session_id", "generation_id", "table_prefix", "published_at", "start_hour", "end_hour", "cutoff_hour", "publication_status", "coverage_scope", "expected_hours", "complete_hours", "in_progress_hours", "missing_hours", "zero_view_hours", "manifest_uri", "status", "snapshots_json"],
+        )
+    dropped_s1 = loader.gc_old_stream_generations(
+        ch_client=ch, database=db, retain_generations=1, gc_grace_seconds=3600, now_utc=now
+    )
+    assert dropped_s1 == ["stream_pub_gi_1_"]
+    cmds_after_s1 = len(ch.commands)
+    dropped_s2 = loader.gc_old_stream_generations(
+        ch_client=ch, database=db, retain_generations=1, gc_grace_seconds=3600, now_utc=now
+    )
+    assert dropped_s2 == []
+    assert [c for c in ch.commands[cmds_after_s1:] if c.startswith("DROP TABLE")] == []
+    assert len(ch.tables[db]["stream_publication_log"]["rows"]) == 2
+
+
 def test_regression_gold_snapshot_fencing_rejects_non_null_parent_on_first_commit():
     gold = _import_gold_job()
 

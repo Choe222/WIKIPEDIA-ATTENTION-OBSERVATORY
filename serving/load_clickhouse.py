@@ -1260,6 +1260,91 @@ def _verify_generation_cross_table_totals(
         )
 
 
+def _run_post_commit_maintenance(
+    *,
+    ch_client: Any,
+    database: str,
+    retain_generations: int,
+    gc_grace_seconds: int,
+    s3_client: Any,
+    bucket: str,
+    warehouse_prefix: str,
+    stream: bool,
+    generation_id: str = "",
+) -> dict[str, Any]:
+    """Isolate post-commit GC and pin updates so object-store errors never fail a committed publication."""
+    warnings: list[str] = []
+    dropped_prefixes: list[str] = []
+    gc_fn = gc_old_stream_generations if stream else gc_old_generations
+
+    try:
+        dropped_prefixes = gc_fn(
+            ch_client=ch_client,
+            database=database,
+            retain_generations=retain_generations,
+            gc_grace_seconds=gc_grace_seconds,
+            s3_client=None,
+            bucket="",
+            warehouse_prefix=warehouse_prefix,
+        )
+    except Exception as exc:
+        op = "post_commit_stream_gc" if stream else "post_commit_gc"
+        err_type = type(exc).__name__
+        logger.warning(
+            "Post-commit maintenance failed operation=%s generation_id=%s error_type=%s",
+            op,
+            generation_id,
+            err_type,
+        )
+        warnings.append(f"{op} failed for {generation_id} ({err_type})")
+
+    pin_sync_status = "skipped"
+    pins_uri: str | None = None
+    if s3_client is not None and bucket:
+        try:
+            pin_res = reconcile_active_pins(
+                ch_client=ch_client,
+                s3_client=s3_client,
+                bucket=bucket,
+                warehouse_prefix=warehouse_prefix,
+                database=database,
+                retain_generations=retain_generations,
+                gc_grace_seconds=gc_grace_seconds,
+                stream=stream,
+            )
+            pin_sync_status = "synced"
+            pins_uri = pin_res["pins_uri"]
+        except Exception as exc:
+            pin_sync_status = "failed"
+            op = "stream_active_pin_write" if stream else "active_pin_write"
+            err_type = type(exc).__name__
+            reconcile_cmd = "--reconcile-pins --stream-pins" if stream else "--reconcile-pins"
+            logger.warning(
+                "Post-commit maintenance failed operation=%s generation_id=%s error_type=%s remediation=%s",
+                op,
+                generation_id,
+                err_type,
+                reconcile_cmd,
+            )
+            if stream:
+                warnings.append(
+                    f"active pin write failed ({err_type}); rerun --reconcile-pins --stream-pins "
+                    "without reloading tables and pause Iceberg snapshot expiration until verified"
+                )
+            else:
+                warnings.append(
+                    f"active pin write failed ({err_type}); rerun --reconcile-pins without reloading tables"
+                )
+
+    return {
+        "dropped_prefixes": dropped_prefixes,
+        "pin_sync_status": pin_sync_status,
+        "pins_uri": pins_uri,
+        "post_commit_ok": len(warnings) == 0,
+        "post_commit_warnings": warnings,
+    }
+
+
 def publish_generation_atomically(
     s3_client,
     ch_client,
@@ -1276,130 +1361,208 @@ def publish_generation_atomically(
     credential_refresh_seconds: int = DEFAULT_CREDENTIAL_REFRESH_SECONDS,
     retain_generations: int = 5,
     gc_grace_seconds: int = 3600,
+    allow_rollback: bool = False,
 ) -> dict[str, Any]:
     """Publish a complete 5-table immutable generation and flip `publication_log` atomically."""
-    now_utc = datetime.now(timezone.utc)
+    database = validate_identifier(database)
+    stage_utc = datetime.now(timezone.utc)
     rand_hex = uuid.uuid4().hex[:6]
-    generation_id = f"gen-{now_utc.strftime('%Y%m%dT%H%M%SZ')}-{rand_hex}"
-    gen_token = f"g_{now_utc.strftime('%Y%m%dT%H%M%S')}_{rand_hex}"
+    generation_id = f"gen-{stage_utc.strftime('%Y%m%dT%H%M%SZ')}-{rand_hex}"
+    gen_token = f"g_{stage_utc.strftime('%Y%m%dT%H%M%S')}_{rand_hex}"
     table_prefix = f"pub_{gen_token}_"
 
     run_id = (
         manifest["run_id"]
         if manifest is not None
-        else f"load-{now_utc.strftime('%Y%m%dT%H%M%SZ')}-{rand_hex}"
+        else f"load-{stage_utc.strftime('%Y%m%dT%H%M%SZ')}-{rand_hex}"
     )
 
-    prev_gen = resolve_active_generation(ch_client, database=database)
-    prev_prefix = prev_gen["table_prefix"] if prev_gen is not None else None
-
-    cred_manager = CredentialRefreshManager(
-        region=region,
-        refresh_interval_seconds=credential_refresh_seconds,
-    )
-
-    pinned_snapshots: dict[str, int | None] = {}
-    counts: dict[str, int] = {}
-    committed = False
-
-    try:
-        for short in GENERATION_TABLE_SHORTS:
-            ch_client.command(f"DROP TABLE IF EXISTS {database}.{table_prefix}{short}")
-            ch_client.command(
-                f"CREATE TABLE {database}.{table_prefix}{short} AS {database}.{short}"
-            )
-
-        if prev_prefix is not None:
-            _copy_untouched_partitions(
-                ch_client=ch_client,
-                database=database,
-                prev_prefix=prev_prefix,
-                new_prefix=table_prefix,
-                start_date=start_date,
-                end_date=end_date,
-            )
-
-        for iceberg_name, ch_short, views_col in TABLE_SYNC_SPECS:
-            snap_id = None
-            if manifest is not None:
-                snap_id = manifest.get("tables", {}).get(iceberg_name, {}).get("snapshot_id")
-            pinned_snapshots[iceberg_name] = snap_id
-            counts[iceberg_name] = sync_table(
-                s3_client=s3_client,
-                ch_client=ch_client,
-                bucket=bucket,
-                region=region,
-                iceberg_table_name=iceberg_name,
-                ch_table_short=f"{table_prefix}{ch_short}",
-                start_date=start_date,
-                end_date=end_date,
-                database=database,
-                catalog_type=catalog_type,
-                warehouse_prefix=warehouse_prefix,
-                snapshot_id=snap_id,
-                views_column=views_col,
-                batch_rows=batch_rows,
-                summary_table_short=f"{table_prefix}daily_traffic_summary",
-                cred_manager=cred_manager,
-            )
-
-        _verify_generation_cross_table_totals(
-            ch_client=ch_client,
-            database=database,
-            table_prefix=table_prefix,
-            start_date=start_date,
-            end_date=end_date,
-        )
-
-        record_publication(
-            ch_client=ch_client,
-            database=database,
-            run_id=run_id,
-            start_date=start_date,
-            end_date=end_date,
-            snapshots=pinned_snapshots,
-            status="COMMITTED",
-            generation_id=generation_id,
-            table_prefix=table_prefix,
-            cutoff_hour=str((manifest or {}).get("cutoff_hour") or ""),
-            publication_status=str((manifest or {}).get("publication_status") or ""),
-            coverage_status=str((manifest or {}).get("coverage_status") or ""),
-            expected_hours=int((manifest or {}).get("expected_hours") or 0),
-            available_hours=int((manifest or {}).get("available_hours") or 0),
-            manifest_uri=manifest_uri,
-            published_at=now_utc,
-        )
-        committed = True
-    finally:
-        if not committed:
-            for short in GENERATION_TABLE_SHORTS:
-                try:
-                    ch_client.command(f"DROP TABLE IF EXISTS {database}.{table_prefix}{short}")
-                except Exception as cleanup_exc:
-                    logger.warning(
-                        "Failed to clean up uncommitted generation table %s.%s%s: %s",
-                        database,
-                        table_prefix,
-                        short,
-                        cleanup_exc,
-                    )
-
-    gc_old_generations(
-        ch_client=ch_client,
-        database=database,
-        retain_generations=retain_generations,
-        gc_grace_seconds=gc_grace_seconds,
+    with acquire_publisher_lock(
         s3_client=s3_client,
         bucket=bucket,
         warehouse_prefix=warehouse_prefix,
-    )
+        database=database,
+        mode="batch",
+    ):
+        prev_gen = resolve_active_generation(ch_client, database=database)
+        _check_cutoff_monotonicity(prev_gen, manifest, allow_rollback=allow_rollback)
+        prev_prefix = prev_gen["table_prefix"] if prev_gen is not None else None
+
+        cred_manager = CredentialRefreshManager(
+            region=region,
+            refresh_interval_seconds=credential_refresh_seconds,
+        )
+
+        pinned_snapshots: dict[str, int | None] = {}
+        counts: dict[str, int] = {}
+        committed = False
+        commit_ts: datetime | None = None
+
+        try:
+            for short in GENERATION_TABLE_SHORTS:
+                ch_client.command(f"DROP TABLE IF EXISTS {database}.{table_prefix}{short}")
+                ch_client.command(
+                    f"CREATE TABLE {database}.{table_prefix}{short} AS {database}.{short}"
+                )
+
+            if prev_prefix is not None:
+                _copy_untouched_partitions(
+                    ch_client=ch_client,
+                    database=database,
+                    prev_prefix=prev_prefix,
+                    new_prefix=table_prefix,
+                    start_date=start_date,
+                    end_date=end_date,
+                )
+
+            for iceberg_name, ch_short, views_col in TABLE_SYNC_SPECS:
+                snap_id = None
+                if manifest is not None:
+                    snap_id = manifest.get("tables", {}).get(iceberg_name, {}).get("snapshot_id")
+                pinned_snapshots[iceberg_name] = snap_id
+                counts[iceberg_name] = sync_table(
+                    s3_client=s3_client,
+                    ch_client=ch_client,
+                    bucket=bucket,
+                    region=region,
+                    iceberg_table_name=iceberg_name,
+                    ch_table_short=f"{table_prefix}{ch_short}",
+                    start_date=start_date,
+                    end_date=end_date,
+                    database=database,
+                    catalog_type=catalog_type,
+                    warehouse_prefix=warehouse_prefix,
+                    snapshot_id=snap_id,
+                    views_column=views_col,
+                    batch_rows=batch_rows,
+                    summary_table_short=f"{table_prefix}daily_traffic_summary",
+                    cred_manager=cred_manager,
+                )
+
+            _verify_generation_cross_table_totals(
+                ch_client=ch_client,
+                database=database,
+                table_prefix=table_prefix,
+                start_date=start_date,
+                end_date=end_date,
+            )
+
+            max_log_ts = _max_published_at(fetch_batch_publication_rows(ch_client, database=database))
+            if allow_rollback and prev_gen is not None:
+                fence_ts = _compute_monotonic_commit_ts(prev_gen, max_log_ts=max_log_ts)
+                commit_ts = fence_ts + timedelta(seconds=1)
+                ch_client.insert(
+                    f"{database}.publication_log",
+                    [
+                        [
+                            f"rollback-{generation_id}",
+                            "",
+                            "",
+                            fence_ts,
+                            start_date,
+                            end_date,
+                            str((manifest or {}).get("cutoff_hour") or ""),
+                            "rollback",
+                            str((manifest or {}).get("coverage_status") or ""),
+                            0,
+                            0,
+                            manifest_uri,
+                            "ROLLBACK",
+                            "{}",
+                        ],
+                        [
+                            run_id,
+                            generation_id,
+                            table_prefix,
+                            commit_ts,
+                            start_date,
+                            end_date,
+                            str((manifest or {}).get("cutoff_hour") or ""),
+                            str((manifest or {}).get("publication_status") or ""),
+                            str((manifest or {}).get("coverage_status") or ""),
+                            int((manifest or {}).get("expected_hours") or 0),
+                            int((manifest or {}).get("available_hours") or 0),
+                            manifest_uri,
+                            "COMMITTED",
+                            json.dumps(pinned_snapshots, sort_keys=True),
+                        ],
+                    ],
+                    column_names=[
+                        "run_id",
+                        "generation_id",
+                        "table_prefix",
+                        "published_at",
+                        "start_date",
+                        "end_date",
+                        "cutoff_hour",
+                        "publication_status",
+                        "coverage_status",
+                        "expected_hours",
+                        "available_hours",
+                        "manifest_uri",
+                        "status",
+                        "snapshots_json",
+                    ],
+                )
+            else:
+                commit_ts = _compute_monotonic_commit_ts(prev_gen, max_log_ts=max_log_ts)
+                record_publication(
+                    ch_client=ch_client,
+                    database=database,
+                    run_id=run_id,
+                    start_date=start_date,
+                    end_date=end_date,
+                    snapshots=pinned_snapshots,
+                    status="COMMITTED",
+                    generation_id=generation_id,
+                    table_prefix=table_prefix,
+                    cutoff_hour=str((manifest or {}).get("cutoff_hour") or ""),
+                    publication_status=str((manifest or {}).get("publication_status") or ""),
+                    coverage_status=str((manifest or {}).get("coverage_status") or ""),
+                    expected_hours=int((manifest or {}).get("expected_hours") or 0),
+                    available_hours=int((manifest or {}).get("available_hours") or 0),
+                    manifest_uri=manifest_uri,
+                    published_at=commit_ts,
+                )
+            committed = True
+        finally:
+            if not committed:
+                for short in GENERATION_TABLE_SHORTS:
+                    try:
+                        ch_client.command(f"DROP TABLE IF EXISTS {database}.{table_prefix}{short}")
+                    except Exception as cleanup_exc:
+                        logger.warning(
+                            "Cleanup failed operation=%s generation_id=%s table=%s.%s%s error_type=%s",
+                            "uncommitted_generation_cleanup",
+                            generation_id,
+                            database,
+                            table_prefix,
+                            short,
+                            type(cleanup_exc).__name__,
+                        )
+
+        post = _run_post_commit_maintenance(
+            ch_client=ch_client,
+            database=database,
+            retain_generations=retain_generations,
+            gc_grace_seconds=gc_grace_seconds,
+            s3_client=s3_client,
+            bucket=bucket,
+            warehouse_prefix=warehouse_prefix,
+            stream=False,
+            generation_id=generation_id,
+        )
 
     return {
+        "status": "committed",
+        "committed": True,
         "run_id": run_id,
         "generation_id": generation_id,
         "table_prefix": table_prefix,
+        "published_at": commit_ts,
         "counts": counts,
         "snapshots": pinned_snapshots,
+        **post,
     }
 
 
@@ -1731,8 +1894,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Enable HTTPS/TLS when connecting to ClickHouse",
     )
     parser.add_argument("--database", default=os.getenv("CH_DB", "wiki_obs"), help="ClickHouse target database")
-    parser.add_argument("--start-date", required=True, type=parse_utc_date, help="Start UTC date (YYYY-MM-DD)")
-    parser.add_argument("--end-date", required=True, type=parse_utc_date, help="End UTC date inclusive (YYYY-MM-DD)")
+    parser.add_argument("--start-date", required=False, type=parse_utc_date, help="Start UTC date (YYYY-MM-DD)")
+    parser.add_argument("--end-date", required=False, type=parse_utc_date, help="End UTC date inclusive (YYYY-MM-DD)")
     parser.add_argument(
         "--catalog-type",
         choices=["hadoop", "glue"],
@@ -1789,11 +1952,83 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional monotonic coordinator fence token checked against the manifest",
     )
+    parser.add_argument(
+        "--allow-rollback",
+        action="store_true",
+        help="Explicitly allow publishing an older cutoff_hour than the currently active generation",
+    )
+    parser.add_argument(
+        "--verify-active-generation",
+        action="store_true",
+        help="Verify that ClickHouse has a COMMITTED generation with all 5 tables present",
+    )
+    parser.add_argument(
+        "--reconcile-pins",
+        action="store_true",
+        help="Rewrite S3 active serving pins from ClickHouse committed log without reloading tables",
+    )
+    parser.add_argument(
+        "--stream-pins",
+        action="store_true",
+        help="When combined with --reconcile-pins, reconcile stream_active_pins.json instead of batch pins",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    ch_kwargs: dict[str, Any] = {
+        "host": args.ch_host,
+        "port": args.ch_port,
+        "username": args.ch_user,
+        "password": args.ch_password,
+        "database": args.database,
+    }
+    if args.ch_secure:
+        ch_kwargs["secure"] = True
+
+    if args.verify_active_generation:
+        ch_client = clickhouse_connect.get_client(**ch_kwargs)
+        try:
+            verdict = verify_active_generation_ready(ch_client, database=args.database)
+        except Exception as exc:
+            logger.error("Active generation verification FAILED: %s", exc)
+            return 1
+        logger.info(
+            "ACTIVE GENERATION VERIFIED generation_id=%s prefix=%s tables=%d",
+            verdict["generation_id"],
+            verdict["table_prefix"],
+            verdict["tables_verified"],
+        )
+        return 0
+
+    if args.reconcile_pins:
+        if args.retain_generations < 1 or args.gc_grace_seconds < 0:
+            logger.error("--retain-generations must be >= 1 and --gc-grace-seconds >= 0")
+            return 2
+        s3_client = boto3.client("s3", region_name=args.region, endpoint_url=resolve_s3_endpoint())
+        ch_client = clickhouse_connect.get_client(**ch_kwargs)
+        res = reconcile_active_pins(
+            ch_client=ch_client,
+            s3_client=s3_client,
+            bucket=args.bucket,
+            warehouse_prefix=args.warehouse_prefix,
+            database=args.database,
+            retain_generations=args.retain_generations,
+            gc_grace_seconds=args.gc_grace_seconds,
+            stream=args.stream_pins,
+        )
+        logger.info(
+            "RECONCILE PINS COMPLETE uri=%s retained=%d stream=%s",
+            res["pins_uri"],
+            res["retained_count"],
+            res["stream"],
+        )
+        return 0
+
+    if args.start_date is None or args.end_date is None:
+        logger.error("--start-date and --end-date are required for batch loading")
+        return 2
     if args.ignore_manifest and args.require_manifest:
         logger.error("Conflicting flags: --ignore-manifest cannot be combined with --require-manifest.")
         return 2
@@ -1865,15 +2100,6 @@ def main(argv: list[str] | None = None) -> int:
                     f"s3://{args.bucket}/{args.warehouse_prefix.strip('/')}/manifests/gold/{manifest['run_id']}.json"
                 )
 
-    ch_kwargs: dict[str, Any] = {
-        "host": args.ch_host,
-        "port": args.ch_port,
-        "username": args.ch_user,
-        "password": args.ch_password,
-        "database": args.database,
-    }
-    if args.ch_secure:
-        ch_kwargs["secure"] = True
     ch_client = clickhouse_connect.get_client(**ch_kwargs)
 
     ensure_clickhouse_schema(ch_client, database=args.database)
@@ -1894,16 +2120,19 @@ def main(argv: list[str] | None = None) -> int:
         credential_refresh_seconds=args.credential_refresh_seconds,
         retain_generations=args.retain_generations,
         gc_grace_seconds=args.gc_grace_seconds,
+        allow_rollback=args.allow_rollback,
     )
     counts = result["counts"]
     fence_log = f" fence_token={args.fence_token}" if args.fence_token is not None else ""
     logger.info(
-        "SYNC COMPLETE run_id=%s generation_id=%s prefix=%s%s daily_rows=%d "
+        "SYNC COMPLETE run_id=%s generation_id=%s prefix=%s%s post_commit_ok=%s pin_sync=%s daily_rows=%d "
         "hourly_summary_rows=%d hourly_top_rows=%d burst_rows=%d",
         result["run_id"],
         result["generation_id"],
         result["table_prefix"],
         fence_log,
+        result.get("post_commit_ok", True),
+        result.get("pin_sync_status", "unknown"),
         counts["pageviews_daily"],
         counts["hourly_traffic_summary"],
         counts["pageviews_hourly_top"],
