@@ -2056,6 +2056,85 @@ def test_regression_migrations_cli_and_rolled_back_future_version():
         migrations.ensure_and_migrate_clickhouse_schema(ch_active_fut, database="db_fut2")
 
 
+def test_diff_finding_b_conditional_publisher_lock_ownership():
+    import io
+    from botocore.exceptions import ClientError
+
+    loader = _import_loader()
+
+    class _ConditionalLockS3:
+        def __init__(self) -> None:
+            self.objects: dict[tuple[str, str], tuple[bytes, str]] = {}
+            self.seq = 0
+            self.delete_calls = 0
+
+        def get_object(self, Bucket: str, Key: str):
+            item = self.objects.get((Bucket, Key))
+            if item is None:
+                raise ClientError({"Error": {"Code": "NoSuchKey", "Message": "missing"}}, "GetObject")
+            return {"Body": io.BytesIO(item[0]), "ETag": item[1]}
+
+        def put_object(self, Bucket: str, Key: str, Body: bytes, IfNoneMatch=None, IfMatch=None, **_kw):
+            cur = self.objects.get((Bucket, Key))
+            if IfNoneMatch == "*" and cur is not None:
+                raise ClientError({"Error": {"Code": "PreconditionFailed", "Message": "exists"}}, "PutObject")
+            if IfMatch is not None and (cur is None or cur[1] != IfMatch):
+                raise ClientError({"Error": {"Code": "PreconditionFailed", "Message": "etag mismatch"}}, "PutObject")
+            self.seq += 1
+            etag = f'"etag-{self.seq}"'
+            self.objects[(Bucket, Key)] = (Body, etag)
+            return {"ETag": etag}
+
+        def delete_object(self, **_kw):
+            self.delete_calls += 1
+            raise AssertionError("Conditional lock must not call unconditional delete_object")
+
+    s3 = _ConditionalLockS3()
+    bkt = "wiki-obs-lock-test"
+    key = "iceberg-warehouse/locks/serving_pub_batch_db_lock.lock.json"
+
+    # Writer 1 acquires lock; simulate process 1 expiry (no expires_at grace left)
+    cm1 = loader.acquire_publisher_lock(
+        s3_client=s3,
+        bucket=bkt,
+        warehouse_prefix="iceberg-warehouse",
+        database="db_lock",
+        mode="batch",
+        owner_id="writer-1",
+        lock_ttl_seconds=-1,
+    )
+    cm1.__enter__()
+    # Clear process-lock map so Writer 2 behaves as a separate process contending on the shared S3 ETag alone
+    loader._PUBLISHER_LOCKS.clear()
+
+    with loader.acquire_publisher_lock(
+        s3_client=s3,
+        bucket=bkt,
+        warehouse_prefix="iceberg-warehouse",
+        database="db_lock",
+        mode="batch",
+        owner_id="writer-2",
+        lock_ttl_seconds=60,
+        lock_wait_seconds=1.0,
+    ):
+        lock_during_w2 = json.loads(s3.objects[(bkt, key)][0].decode())
+        assert lock_during_w2["owner_id"] == "writer-2"
+        assert lock_during_w2["status"] == "HELD"
+
+        # Writer 1 exiting late MUST NOT delete or overwrite Writer 2's active lock!
+        cm1.__exit__(None, None, None)
+
+        lock_after_w1_exit = json.loads(s3.objects[(bkt, key)][0].decode())
+        assert lock_after_w1_exit["owner_id"] == "writer-2"
+        assert lock_after_w1_exit["status"] == "HELD"
+
+    # After Writer 2 cleanly exits, lock status transitions to RELEASED
+    lock_released = json.loads(s3.objects[(bkt, key)][0].decode())
+    assert lock_released["owner_id"] == "writer-2"
+    assert lock_released["status"] == "RELEASED"
+    assert s3.delete_calls == 0
+
+
 def test_regression_gold_snapshot_fencing_rejects_non_null_parent_on_first_commit():
     gold = _import_gold_job()
 

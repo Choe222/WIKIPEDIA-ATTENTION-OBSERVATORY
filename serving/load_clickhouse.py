@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 import inspect
 import json
@@ -9,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import threading
 import time
 from typing import Any, Iterator
 import uuid
@@ -93,6 +95,248 @@ TABLE_SYNC_SPECS: tuple[tuple[str, str, str | None], ...] = (
     ("pageviews_hourly_top", "gold_pageviews_hourly_top", "hourly_views"),
     ("attention_bursts", "gold_attention_bursts", "hourly_views"),
 )
+
+
+class StalePublicationError(ValueError):
+    """Raised when a publication attempts to move cutoff_hour backwards without allow_rollback."""
+
+
+_PUBLISHER_LOCKS: dict[tuple[str, str], threading.Lock] = {}
+_PUBLISHER_LOCKS_GUARD = threading.Lock()
+
+
+def _get_process_publisher_lock(database: str, mode: str) -> threading.Lock:
+    key = (database, mode)
+    with _PUBLISHER_LOCKS_GUARD:
+        lock = _PUBLISHER_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _PUBLISHER_LOCKS[key] = lock
+        return lock
+
+
+def _coerce_utc_datetime(value: Any) -> datetime | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def _check_cutoff_monotonicity(
+    prev_gen: dict[str, Any] | None,
+    manifest: dict[str, Any] | None,
+    *,
+    allow_rollback: bool,
+) -> None:
+    if allow_rollback or prev_gen is None or manifest is None:
+        return
+    prev_cutoff = _coerce_utc_datetime(prev_gen.get("cutoff_hour"))
+    new_cutoff = _coerce_utc_datetime(manifest.get("cutoff_hour"))
+    if prev_cutoff is not None and new_cutoff is not None and new_cutoff < prev_cutoff:
+        raise StalePublicationError(
+            f"Refusing backwards cutoff_hour {manifest.get('cutoff_hour')!r} < "
+            f"active {prev_gen.get('cutoff_hour')!r}; pass allow_rollback=True / --allow-rollback to override."
+        )
+
+
+def _max_published_at(rows: list[dict[str, Any]]) -> datetime | None:
+    max_dt: datetime | None = None
+    for row in rows:
+        dt = _coerce_utc_datetime(row.get("published_at"))
+        if dt is not None and (max_dt is None or dt > max_dt):
+            max_dt = dt
+    return max_dt
+
+
+def _compute_monotonic_commit_ts(
+    prev_gen: dict[str, Any] | None,
+    *,
+    max_log_ts: datetime | None = None,
+) -> datetime:
+    commit_ts = datetime.now(timezone.utc)
+    floor_dt: datetime | None = _coerce_utc_datetime(max_log_ts)
+    if prev_gen is not None:
+        prev_dt = _coerce_utc_datetime(prev_gen.get("published_at"))
+        if prev_dt is not None and (floor_dt is None or prev_dt > floor_dt):
+            floor_dt = prev_dt
+    if floor_dt is not None and commit_ts <= floor_dt:
+        commit_ts = floor_dt + timedelta(seconds=1)
+    return commit_ts
+
+
+def _is_precondition_failed(exc: Exception) -> bool:
+    resp = getattr(exc, "response", None)
+    if isinstance(resp, dict):
+        code = str(resp.get("Error", {}).get("Code", ""))
+        if code in ("PreconditionFailed", "ConditionalRequestFailed", "412"):
+            return True
+    msg = str(exc).lower()
+    return "precondition" in msg or "412" in msg or "conditional" in msg
+
+
+def _is_not_found_error(exc: Exception) -> bool:
+    resp = getattr(exc, "response", None)
+    if isinstance(resp, dict):
+        code = str(resp.get("Error", {}).get("Code", ""))
+        if code in ("NoSuchKey", "404", "NotFound"):
+            return True
+    msg = str(exc).lower()
+    return "nosuchkey" in msg or "404" in msg
+
+
+@contextmanager
+def acquire_publisher_lock(
+    *,
+    s3_client: Any = None,
+    bucket: str = "",
+    warehouse_prefix: str = "iceberg-warehouse",
+    database: str = "wiki_obs",
+    mode: str = "batch",
+    owner_id: str | None = None,
+    lock_ttl_seconds: int = 600,
+    wait_timeout_seconds: float = 10.0,
+    lock_wait_seconds: float | None = None,
+):
+    """Serialize publishers targeting the same ClickHouse database and serving mode.
+
+    Lock lease assumptions beyond ``lock_ttl_seconds`` (default 600s):
+    - Leases use a fixed S3 TTL with no background heartbeat renewal.
+    - If a paused or slow writer stalls past 600s, another publisher may reclaim the S3
+      lock atomically via conditional ``IfMatch``; late exit by the stalled writer
+      attempts conditional release with its own ETag and cannot delete the successor's lock.
+    - Cutoff-first generation ranking in ``resolve_active_*`` / GC / pin reconciliation
+      prevents an out-of-order older-cutoff commit from superseding a newer cutoff in
+      readers, GC, or pins, because ClickHouse ``INSERT`` does not enforce server-side
+      fencing tokens. Multi-week backfills expected to exceed 600s must either serialize
+      via external scheduling or increase ``lock_ttl_seconds``.
+    """
+    effective_wait = float(wait_timeout_seconds if lock_wait_seconds is None else lock_wait_seconds)
+    proc_lock = _get_process_publisher_lock(database, mode)
+    acquired_proc = proc_lock.acquire(timeout=effective_wait)
+    if not acquired_proc:
+        raise RuntimeError(f"Timed out waiting for in-process publisher lock ({database}, {mode}).")
+
+    s3_locked = False
+    acquired_etag = ""
+    lock_key = f"{warehouse_prefix.strip('/')}/locks/serving_pub_{mode}_{database}.lock.json"
+    holder = owner_id or f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    try:
+        if s3_client is not None and bucket and hasattr(s3_client, "put_object") and hasattr(s3_client, "get_object"):
+            deadline = time.monotonic() + max(0.0, effective_wait)
+            while True:
+                now = datetime.now(timezone.utc)
+                now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+                exp_iso = (now + timedelta(seconds=lock_ttl_seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                body = json.dumps(
+                    {
+                        "schema_version": 1,
+                        "owner_id": holder,
+                        "database": database,
+                        "mode": mode,
+                        "status": "HELD",
+                        "acquired_at": now_iso,
+                        "expires_at": exp_iso,
+                        "updated_at": now_iso,
+                    },
+                    sort_keys=True,
+                ).encode("utf-8")
+                try:
+                    put_resp = s3_client.put_object(
+                        Bucket=bucket,
+                        Key=lock_key,
+                        Body=body,
+                        ContentType="application/json",
+                        IfNoneMatch="*",
+                    )
+                    acquired_etag = str((put_resp or {}).get("ETag") or "").strip()
+                    s3_locked = True
+                    break
+                except TypeError:
+                    # Lightweight test stub without IfNoneMatch parameter: keep process-level lock.
+                    break
+                except ClientError as exc:
+                    if not _is_precondition_failed(exc):
+                        raise
+                    reclaimed = False
+                    try:
+                        resp = s3_client.get_object(Bucket=bucket, Key=lock_key)
+                        existing_etag = str(resp.get("ETag") or "").strip()
+                        raw_body = resp["Body"].read()
+                        existing = json.loads(
+                            raw_body.decode("utf-8") if isinstance(raw_body, bytes) else raw_body
+                        )
+                        existing_status = str(existing.get("status") or "HELD").upper()
+                        exp_dt = _coerce_utc_datetime(existing.get("expires_at"))
+                        takeover_allowed = existing_status == "RELEASED" or (
+                            exp_dt is not None and exp_dt <= datetime.now(timezone.utc)
+                        )
+                        if takeover_allowed and existing_etag:
+                            put_resp = s3_client.put_object(
+                                Bucket=bucket,
+                                Key=lock_key,
+                                Body=body,
+                                ContentType="application/json",
+                                IfMatch=existing_etag,
+                            )
+                            acquired_etag = str((put_resp or {}).get("ETag") or "").strip()
+                            s3_locked = True
+                            break
+                    except ClientError as inner_exc:
+                        if _is_precondition_failed(inner_exc) or _is_not_found_error(inner_exc):
+                            reclaimed = True
+                    except Exception:
+                        pass
+                    if reclaimed:
+                        continue
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(
+                            f"Timed out waiting for S3 publisher lock s3://{bucket}/{lock_key}."
+                        ) from exc
+                    time.sleep(0.05)
+        yield
+    finally:
+        if s3_locked and acquired_etag:
+            now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            release_body = json.dumps(
+                {
+                    "schema_version": 1,
+                    "owner_id": holder,
+                    "database": database,
+                    "mode": mode,
+                    "status": "RELEASED",
+                    "expires_at": now_iso,
+                    "updated_at": now_iso,
+                },
+                sort_keys=True,
+            ).encode("utf-8")
+            try:
+                s3_client.put_object(
+                    Bucket=bucket,
+                    Key=lock_key,
+                    Body=release_body,
+                    ContentType="application/json",
+                    IfMatch=acquired_etag,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Publisher lock release skipped or lost ownership for s3://%s/%s (%s)",
+                    bucket,
+                    lock_key,
+                    type(exc).__name__,
+                )
+        proc_lock.release()
 
 
 def parse_utc_date(value: str) -> date:
@@ -751,25 +995,6 @@ def write_active_pins(
     uri = f"s3://{bucket}/{key}"
     logger.info("Updated active serving pins registry: %s (%d generation(s))", uri, len(retained_generations))
     return uri
-
-
-def _coerce_utc_datetime(value: Any) -> datetime | None:
-    if value is None or value == "":
-        return None
-    if isinstance(value, datetime):
-        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
-    if not isinstance(value, str):
-        return None
-    text = value.strip()
-    if not text:
-        return None
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 
 def _list_existing_tables(ch_client, database: str) -> set[str]:
