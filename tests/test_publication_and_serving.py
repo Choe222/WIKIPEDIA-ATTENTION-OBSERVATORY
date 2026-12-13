@@ -2652,6 +2652,367 @@ def test_diff_finding_a_load_bytes_none_sanitized_warnings_and_pin_retry(monkeyp
     assert publish_calls == 2
 
 
+def test_codex_item_a_sanitized_logs_and_stream_pin_remediation(monkeypatch, caplog):
+    import io
+    import logging
+    from botocore.exceptions import ClientError
+
+    loader = _import_loader()
+    ch = _StatefulFakeClickHouse()
+    db = "wiki_obs_item_a"
+    loader.ensure_clickhouse_schema(ch, database=db)
+
+    class _PinFailS3(_MemoryS3Pins):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_pins = True
+
+        def put_object(self, Bucket: str, Key: str, Body: bytes, **kwargs):
+            if self.fail_pins and Key.endswith(("active_pins.json", "stream_active_pins.json")):
+                raise RuntimeError("SYNTHETIC_MARKER")
+            return super().put_object(Bucket=Bucket, Key=Key, Body=Body, **kwargs)
+
+        def get_object(self, Bucket: str, Key: str):
+            val = self.objects.get((Bucket, Key))
+            if val is None:
+                raise ClientError({"Error": {"Code": "NoSuchKey", "Message": "missing"}}, "GetObject")
+            return {"Body": io.BytesIO(val)}
+
+    d = date(2026, 11, 16)
+    _make_generation_sync_mocks(monkeypatch, loader, _sample_day_payload(d, 100))
+    s3 = _PinFailS3()
+
+    def _fail_gc_batch(**_kw):
+        raise RuntimeError("SYNTHETIC_MARKER")
+
+    def _fail_gc_stream(**_kw):
+        raise RuntimeError("SYNTHETIC_MARKER")
+
+    monkeypatch.setattr(loader, "gc_old_generations", _fail_gc_batch)
+    caplog.set_level(logging.WARNING, logger=loader.logger.name)
+
+    res_batch = loader.publish_generation_atomically(
+        s3_client=s3,
+        ch_client=ch,
+        bucket="bkt",
+        region="ap-southeast-2",
+        start_date=d,
+        end_date=d,
+        database=db,
+        manifest=_valid_v2_manifest(),
+    )
+    assert res_batch["pin_sync_status"] == "failed"
+    assert res_batch["post_commit_ok"] is False
+    assert "SYNTHETIC_MARKER" not in caplog.text
+    assert "SYNTHETIC_MARKER" not in " ".join(res_batch["post_commit_warnings"])
+    assert "operation=post_commit_gc" in caplog.text
+    assert "operation=active_pin_write" in caplog.text
+    assert res_batch["generation_id"] in caplog.text
+    assert "error_type=RuntimeError" in caplog.text
+
+    caplog.clear()
+    monkeypatch.setattr(loader, "gc_old_stream_generations", _fail_gc_stream)
+    monkeypatch.setattr(loader, "sync_table", lambda **_kw: 5)
+    orig_query = ch.query
+
+    def _fail_stream_bytes(sql: str, parameters=None):
+        if "coalesce(sum(total_bytes), 0)" in sql:
+            raise RuntimeError("SYNTHETIC_MARKER")
+        return orig_query(sql, parameters=parameters)
+
+    monkeypatch.setattr(ch, "query", _fail_stream_bytes)
+
+    s_manifest = {
+        "schema_version": 1,
+        "source_mode": "stream",
+        "status": "COMMITTED",
+        "publication_status": "provisional",
+        "run_id": "stream-item-a",
+        "session_id": "s-item-a",
+        "published_at": "2026-11-16T16:05:00Z",
+        "catalog_type": "hadoop",
+        "warehouse_root": "s3://bkt/iceberg-warehouse",
+        "tables": {
+            "hourly_traffic_summary": {"table": "lakehouse.streaming.hourly_traffic_summary", "snapshot_id": 701},
+            "pageviews_hourly_top": {"table": "lakehouse.streaming.pageviews_hourly_top", "snapshot_id": 702},
+        },
+        "event_time_range": {"start_hour": "2026-11-16T16:00:00Z", "end_hour": "2026-11-16T16:00:00Z"},
+        "cutoff_hour": "2026-11-16T16:00:00Z",
+        "coverage": {"expected_hours": 1, "complete_hours": 1, "in_progress_hours": 0, "missing_hours": 0, "zero_view_hours": 0, "coverage_scope": "full"},
+        "source_versions": {},
+    }
+    res_stream = loader.publish_stream_generation_atomically(
+        s3_client=s3,
+        ch_client=ch,
+        bucket="bkt",
+        region="ap-southeast-2",
+        manifest=s_manifest,
+        database=db,
+    )
+    assert res_stream["committed"] is True
+    assert res_stream["load_bytes"] is None
+    assert res_stream["pin_sync_status"] == "failed"
+    assert "SYNTHETIC_MARKER" not in caplog.text
+    assert "SYNTHETIC_MARKER" not in " ".join(res_stream["post_commit_warnings"])
+    for op_name in ("post_commit_stream_gc", "stream_active_pin_write", "stream_byte_metrics"):
+        assert f"operation={op_name}" in caplog.text
+    assert f"generation_id={res_stream['generation_id']}" in caplog.text
+    assert "error_type=RuntimeError" in caplog.text
+    assert "--reconcile-pins --stream-pins" in caplog.text
+    stream_warnings = " ".join(res_stream["post_commit_warnings"])
+    assert "--reconcile-pins --stream-pins" in stream_warnings
+    assert "pause Iceberg snapshot expiration until verified" in stream_warnings
+
+    caplog.clear()
+    res_noop = loader.publish_stream_generation_atomically(
+        s3_client=s3,
+        ch_client=ch,
+        bucket="bkt",
+        region="ap-southeast-2",
+        manifest=s_manifest,
+        database=db,
+    )
+    assert res_noop["status"] == "noop"
+    assert res_noop["pin_sync_status"] == "failed"
+    assert "SYNTHETIC_MARKER" not in caplog.text
+    assert "SYNTHETIC_MARKER" not in " ".join(res_noop["post_commit_warnings"])
+    assert "operation=stream_noop_pin_reconcile" in caplog.text
+    assert f"generation_id={res_stream['generation_id']}" in caplog.text
+    assert "--reconcile-pins --stream-pins" in caplog.text
+    assert "pause Iceberg snapshot expiration until verified" in " ".join(res_noop["post_commit_warnings"])
+
+
+def test_codex_item_b_reversed_cutoff_readers_gc_pins_and_preservations(monkeypatch):
+    loader = _import_loader()
+    migrations = _import_migrations()
+
+    assert "600" in (loader.acquire_publisher_lock.__doc__ or "")
+
+    # Part 1: Batch publication_log reversed cutoff + legacy + allow_rollback
+    ch_batch = _StatefulFakeClickHouse()
+    db_b = "wiki_obs_item_b_batch"
+    loader.ensure_clickhouse_schema(ch_batch, database=db_b)
+    s3_b = _MemoryS3Pins()
+    d = date(2026, 11, 16)
+    base_t = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+
+    for short in loader.GENERATION_TABLE_SHORTS:
+        ch_batch.command(f"CREATE TABLE {db_b}.pub_g_newcut_{short} AS {db_b}.{short}")
+        ch_batch.command(f"CREATE TABLE {db_b}.pub_g_oldcut_{short} AS {db_b}.{short}")
+
+    loader.record_publication(
+        ch_client=ch_batch,
+        database=db_b,
+        run_id="run-18",
+        start_date=d,
+        end_date=d,
+        snapshots={"pageviews_daily": 118},
+        generation_id="gen-newcut",
+        table_prefix="pub_g_newcut_",
+        cutoff_hour="2026-11-16T18:00:00Z",
+        published_at=base_t,
+    )
+    # Seed already-committed older cutoff with LATER published_at
+    loader.record_publication(
+        ch_client=ch_batch,
+        database=db_b,
+        run_id="run-15-late",
+        start_date=d,
+        end_date=d,
+        snapshots={"pageviews_daily": 115},
+        generation_id="gen-oldcut",
+        table_prefix="pub_g_oldcut_",
+        cutoff_hour="2026-11-16T15:00:00Z",
+        published_at=base_t + timedelta(minutes=5),
+    )
+
+    assert migrations.resolve_active_generation(ch_batch, database=db_b)["generation_id"] == "gen-newcut"
+    pin_b = loader.reconcile_active_pins(
+        ch_client=ch_batch,
+        s3_client=s3_b,
+        bucket="bkt",
+        database=db_b,
+        retain_generations=1,
+        gc_grace_seconds=0,
+        now_utc=base_t + timedelta(minutes=10),
+    )
+    assert pin_b["retained_generations"] == ["gen-newcut"]
+    dropped_b = loader.gc_old_generations(
+        ch_client=ch_batch,
+        database=db_b,
+        retain_generations=1,
+        gc_grace_seconds=0,
+        s3_client=s3_b,
+        bucket="bkt",
+        now_utc=base_t + timedelta(minutes=10),
+    )
+    assert dropped_b == ["pub_g_oldcut_"]
+
+    # Explicit rollback (allow_rollback=True) makes 14:00Z active, retained & pinned
+    _make_generation_sync_mocks(monkeypatch, loader, _sample_day_payload(d, 140))
+    rb_manifest = {
+        **_valid_v2_manifest(),
+        "run_id": "run-14-rollback",
+        "cutoff_hour": "2026-11-16T14:00:00Z",
+    }
+    res_rb = loader.publish_generation_atomically(
+        s3_client=s3_b,
+        ch_client=ch_batch,
+        bucket="bkt",
+        region="ap-southeast-2",
+        start_date=d,
+        end_date=d,
+        database=db_b,
+        manifest=rb_manifest,
+        retain_generations=1,
+        gc_grace_seconds=0,
+        allow_rollback=True,
+    )
+    assert migrations.resolve_active_generation(ch_batch, database=db_b)["generation_id"] == res_rb["generation_id"]
+    pin_rb = loader.reconcile_active_pins(
+        ch_client=ch_batch,
+        s3_client=s3_b,
+        bucket="bkt",
+        database=db_b,
+        retain_generations=1,
+        gc_grace_seconds=0,
+        now_utc=datetime(2099, 1, 1, tzinfo=timezone.utc),
+    )
+    assert pin_rb["retained_generations"] == [res_rb["generation_id"]]
+
+    # Legacy batch rows (empty cutoff_hour) still rank by published_at DESC
+    db_leg = "wiki_obs_item_b_legacy"
+    loader.ensure_clickhouse_schema(ch_batch, database=db_leg)
+    loader.record_publication(
+        ch_client=ch_batch, database=db_leg, run_id="leg-1", start_date=d, end_date=d,
+        snapshots={"pageviews_daily": 1}, generation_id="gen-leg-1", table_prefix="pub_g_l1_",
+        cutoff_hour="", published_at=base_t,
+    )
+    loader.record_publication(
+        ch_client=ch_batch, database=db_leg, run_id="leg-2", start_date=d, end_date=d,
+        snapshots={"pageviews_daily": 2}, generation_id="gen-leg-2", table_prefix="pub_g_l2_",
+        cutoff_hour="", published_at=base_t + timedelta(minutes=1),
+    )
+    assert migrations.resolve_active_generation(ch_batch, database=db_leg)["generation_id"] == "gen-leg-2"
+
+    # Part 2: Stream same-session reversed cutoff, rollback, new session, disable, legacy
+    ch_s = _StatefulFakeClickHouse()
+    db_s = "wiki_obs_item_b_stream"
+    loader.ensure_clickhouse_schema(ch_s, database=db_s)
+    loader.ensure_stream_serving_schema(ch_s, database=db_s)
+    s3_s = _MemoryS3Pins()
+
+    def _insert_stream_row(
+        *, run_id: str, session_id: str, generation_id: str, table_prefix: str, cutoff_hour: str,
+        published_at: datetime, snaps: dict[str, int], create_tables: bool = True,
+    ) -> None:
+        if create_tables:
+            for short in loader.STREAM_GENERATION_TABLE_SHORTS:
+                ch_s.command(f"CREATE TABLE {db_s}.{table_prefix}{short} AS {db_s}.{short}")
+        ch_s.insert(
+            f"{db_s}.stream_publication_log",
+            [[run_id, session_id, generation_id, table_prefix, published_at, "2026-11-01T00:00:00Z", cutoff_hour, cutoff_hour, "provisional", "subset", 3, 2, 0, 0, 0, "", "COMMITTED", json.dumps(snaps)]],
+            column_names=[
+                "run_id", "session_id", "generation_id", "table_prefix", "published_at",
+                "start_hour", "end_hour", "cutoff_hour", "publication_status", "coverage_scope",
+                "expected_hours", "complete_hours", "in_progress_hours", "missing_hours",
+                "zero_view_hours", "manifest_uri", "status", "snapshots_json",
+            ],
+        )
+
+    _insert_stream_row(
+        run_id="sr-orig-b35", session_id="orig", generation_id="sgen-b35", table_prefix="stream_pub_sg_b35_",
+        cutoff_hour="2026-11-01T02:00:00Z", published_at=base_t, snaps={"hourly_traffic_summary": 501, "pageviews_hourly_top": 502},
+    )
+    # Seed already-committed same-session row with OLDER cutoff (01:00Z) and LATER published_at
+    _insert_stream_row(
+        run_id="sr-orig-b15-late", session_id="orig", generation_id="sgen-b15", table_prefix="stream_pub_sg_b15_",
+        cutoff_hour="2026-11-01T01:00:00Z", published_at=base_t + timedelta(minutes=5), snaps={"hourly_traffic_summary": 401, "pageviews_hourly_top": 402},
+    )
+
+    assert migrations.resolve_active_stream_generation(ch_s, database=db_s)["generation_id"] == "sgen-b35"
+    pin_s = loader.reconcile_active_pins(
+        ch_client=ch_s, s3_client=s3_s, bucket="bkt", database=db_s,
+        retain_generations=1, gc_grace_seconds=0, now_utc=base_t + timedelta(minutes=10), stream=True,
+    )
+    assert pin_s["retained_generations"] == ["sgen-b35"]
+    dropped_s = loader.gc_old_stream_generations(
+        ch_client=ch_s, database=db_s, retain_generations=1, gc_grace_seconds=0,
+        s3_client=s3_s, bucket="bkt", now_utc=base_t + timedelta(minutes=10),
+    )
+    assert dropped_s == ["stream_pub_sg_b15_"]
+
+    # Explicit rollback in same session "orig" to 01:00Z succeeds and becomes active/pinned
+    monkeypatch.setattr(loader, "sync_table", lambda **_kw: 4)
+
+    def _smanifest(run_id: str, session_id: str, cutoff: str, sa: int, sb: int) -> dict:
+        return {
+            "schema_version": 1,
+            "source_mode": "stream",
+            "status": "COMMITTED",
+            "publication_status": "provisional",
+            "run_id": run_id,
+            "session_id": session_id,
+            "published_at": "2026-12-10T12:15:00Z",
+            "catalog_type": "hadoop",
+            "warehouse_root": "s3://bkt/iceberg-warehouse",
+            "tables": {
+                "hourly_traffic_summary": {"table": "lakehouse.streaming.hourly_traffic_summary", "snapshot_id": sa},
+                "pageviews_hourly_top": {"table": "lakehouse.streaming.pageviews_hourly_top", "snapshot_id": sb},
+            },
+            "event_time_range": {"start_hour": "2026-11-01T00:00:00Z", "end_hour": cutoff},
+            "cutoff_hour": cutoff,
+            "coverage": {"expected_hours": 3, "complete_hours": 1, "in_progress_hours": 0, "missing_hours": 0, "zero_view_hours": 0, "coverage_scope": "subset"},
+            "source_versions": {},
+        }
+
+    rb_s = loader.publish_stream_generation_atomically(
+        s3_client=s3_s, ch_client=ch_s, bucket="bkt", region="ap-southeast-2",
+        manifest=_smanifest("sr-orig-rb", "orig", "2026-11-01T01:00:00Z", 401, 402),
+        database=db_s, retain_generations=1, gc_grace_seconds=0, allow_rollback=True,
+    )
+    assert rb_s["status"] == "committed"
+    assert migrations.resolve_active_stream_generation(ch_s, database=db_s)["generation_id"] == rb_s["generation_id"]
+
+    # New session starting at 00:00Z supersedes old session "orig" in reader, GC & pins
+    fresh_s = loader.publish_stream_generation_atomically(
+        s3_client=s3_s, ch_client=ch_s, bucket="bkt", region="ap-southeast-2",
+        manifest=_smanifest("sr-fresh", "fresh-sess", "2026-11-01T00:00:00Z", 301, 302),
+        database=db_s, retain_generations=1, gc_grace_seconds=0,
+    )
+    assert migrations.resolve_active_stream_generation(ch_s, database=db_s)["generation_id"] == fresh_s["generation_id"]
+    assert loader.reconcile_active_pins(
+        ch_client=ch_s, s3_client=s3_s, bucket="bkt", database=db_s,
+        retain_generations=1, gc_grace_seconds=0, now_utc=datetime(2099, 1, 1, tzinfo=timezone.utc), stream=True,
+    )["retained_generations"] == [fresh_s["generation_id"]]
+
+    # Disable stream serving returns None, and publishing a new session afterwards re-enables it
+    migrations.rollback_stream_serving_mode(ch_s, database=db_s, reason="test_disable")
+    assert migrations.resolve_active_stream_generation(ch_s, database=db_s) is None
+    after_disable_s = loader.publish_stream_generation_atomically(
+        s3_client=s3_s, ch_client=ch_s, bucket="bkt", region="ap-southeast-2",
+        manifest=_smanifest("sr-after-disable", "post-disable", "2026-11-01T01:00:00Z", 305, 306),
+        database=db_s, retain_generations=1, gc_grace_seconds=0,
+    )
+    assert migrations.resolve_active_stream_generation(ch_s, database=db_s)["generation_id"] == after_disable_s["generation_id"]
+
+    # Legacy stream rows with empty cutoff_hour rank by published_at DESC
+    db_sl = "wiki_obs_item_b_stream_leg"
+    loader.ensure_stream_serving_schema(ch_s, database=db_sl)
+    for idx, gid in enumerate(("sgen-leg-1", "sgen-leg-2")):
+        ch_s.insert(
+            f"{db_sl}.stream_publication_log",
+            [[f"sl-{idx}", "leg-s", gid, f"stream_pub_sg_l{idx}_", base_t + timedelta(minutes=idx), "", "", "", "provisional", "full", 1, 1, 0, 0, 0, "", "COMMITTED", "{}"]],
+            column_names=[
+                "run_id", "session_id", "generation_id", "table_prefix", "published_at",
+                "start_hour", "end_hour", "cutoff_hour", "publication_status", "coverage_scope",
+                "expected_hours", "complete_hours", "in_progress_hours", "missing_hours",
+                "zero_view_hours", "manifest_uri", "status", "snapshots_json",
+            ],
+        )
+    assert migrations.resolve_active_stream_generation(ch_s, database=db_sl)["generation_id"] == "sgen-leg-2"
+
+
 def test_regression_gold_snapshot_fencing_rejects_non_null_parent_on_first_commit():
     gold = _import_gold_job()
 
