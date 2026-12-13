@@ -486,6 +486,8 @@ class _StatefulFakeClickHouse:
         norm = " ".join(sql.split())
         with self.lock:
             if "FROM system.tables" in norm:
+                if "coalesce(sum(total_bytes), 0)" in norm:
+                    return _QueryRes([(0,)])
                 m = re.search(r"database\s*=\s*'([^']+)'", norm)
                 db = m.group(1) if m else ""
                 out = []
@@ -537,6 +539,64 @@ class _StatefulFakeClickHouse:
                 ]
                 return _QueryRes([(r["metadata_json"],) for r in rows[:1]])
 
+            if "top_views > s.total_views" in norm:
+                return _QueryRes([(0,)])
+
+            if "stream_publication_log" in norm and "SELECT generation_id, run_id, table_prefix" in norm:
+                m_tbl = re.search(r"FROM\s+([A-Za-z0-9_]+\.[A-Za-z0-9_]+)", norm)
+                db, tbl = self._split_fqn(m_tbl.group(1))
+                rows = [
+                    r
+                    for r in self.tables.get(db, {}).get(tbl, {}).get("rows", [])
+                    if r.get("status") == "COMMITTED" and r.get("table_prefix") and r.get("generation_id")
+                ]
+                rows.sort(key=lambda r: (r["published_at"], r.get("generation_id", ""), r["run_id"]), reverse=True)
+                return _QueryRes(
+                    [
+                        (
+                            r["generation_id"],
+                            r["run_id"],
+                            r["table_prefix"],
+                            r["published_at"],
+                            r["snapshots_json"],
+                        )
+                        for r in rows
+                    ]
+                )
+
+            if "stream_publication_log" in norm:
+                m_tbl = re.search(r"FROM\s+([A-Za-z0-9_]+\.[A-Za-z0-9_]+)", norm)
+                db, tbl = self._split_fqn(m_tbl.group(1))
+                rows = list(self.tables.get(db, {}).get(tbl, {}).get("rows", []))
+                rows.sort(key=lambda r: (r["published_at"], r.get("generation_id", ""), r["run_id"]), reverse=True)
+                if "LIMIT 1" in norm:
+                    rows = rows[:1]
+                return _QueryRes(
+                    [
+                        (
+                            r["run_id"],
+                            r.get("session_id", ""),
+                            r.get("generation_id", ""),
+                            r.get("table_prefix", ""),
+                            r["published_at"],
+                            r.get("start_hour", ""),
+                            r.get("end_hour", ""),
+                            r.get("cutoff_hour", ""),
+                            r.get("publication_status", "provisional"),
+                            r.get("coverage_scope", "full"),
+                            r.get("expected_hours", 0),
+                            r.get("complete_hours", 0),
+                            r.get("in_progress_hours", 0),
+                            r.get("missing_hours", 0),
+                            r.get("zero_view_hours", 0),
+                            r.get("manifest_uri", ""),
+                            r["status"],
+                            r["snapshots_json"],
+                        )
+                        for r in rows
+                    ]
+                )
+
             if "publication_log" in norm and "SELECT count()" in norm:
                 m_tbl = re.search(r"FROM\s+([A-Za-z0-9_]+\.[A-Za-z0-9_]+)", norm)
                 db, tbl = self._split_fqn(m_tbl.group(1))
@@ -555,7 +615,7 @@ class _StatefulFakeClickHouse:
                     for r in self.tables.get(db, {}).get(tbl, {}).get("rows", [])
                     if r.get("status") == "COMMITTED" and r.get("table_prefix") and r.get("generation_id")
                 ]
-                rows.sort(key=lambda r: r["published_at"], reverse=True)
+                rows.sort(key=lambda r: (r["published_at"], r.get("generation_id", ""), r["run_id"]), reverse=True)
                 return _QueryRes(
                     [
                         (
@@ -572,15 +632,19 @@ class _StatefulFakeClickHouse:
             if "publication_log" in norm and "SELECT run_id, generation_id, table_prefix" in norm:
                 m_tbl = re.search(r"FROM\s+([A-Za-z0-9_]+\.[A-Za-z0-9_]+)", norm)
                 db, tbl = self._split_fqn(m_tbl.group(1))
+                allowed_statuses = (
+                    {"COMMITTED", "ROLLBACK"}
+                    if "IN ('COMMITTED', 'ROLLBACK')" in norm
+                    else {"COMMITTED"}
+                )
                 rows = [
                     r
                     for r in self.tables.get(db, {}).get(tbl, {}).get("rows", [])
-                    if r.get("status") == "COMMITTED"
+                    if r.get("status") in allowed_statuses
                 ]
-                rows.sort(key=lambda r: r["published_at"], reverse=True)
-                if not rows:
-                    return _QueryRes([])
-                r = rows[0]
+                rows.sort(key=lambda r: (r["published_at"], r.get("generation_id", ""), r["run_id"]), reverse=True)
+                if "LIMIT 1" in norm:
+                    rows = rows[:1]
                 return _QueryRes(
                     [
                         (
@@ -599,6 +663,7 @@ class _StatefulFakeClickHouse:
                             r["status"],
                             r["snapshots_json"],
                         )
+                        for r in rows
                     ]
                 )
 

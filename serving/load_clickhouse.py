@@ -26,7 +26,11 @@ try:
         STREAM_GENERATION_TABLE_SHORTS,
         ensure_and_migrate_clickhouse_schema,
         ensure_stream_serving_schema,
+        fetch_batch_publication_rows,
+        fetch_stream_publication_rows,
         get_stream_create_sql,
+        rank_batch_generations,
+        rank_stream_generations,
         resolve_active_generation,
         resolve_active_stream_generation,
         validate_identifier,
@@ -37,7 +41,11 @@ except ImportError:
         STREAM_GENERATION_TABLE_SHORTS,
         ensure_and_migrate_clickhouse_schema,
         ensure_stream_serving_schema,
+        fetch_batch_publication_rows,
+        fetch_stream_publication_rows,
         get_stream_create_sql,
+        rank_batch_generations,
+        rank_stream_generations,
         resolve_active_generation,
         resolve_active_stream_generation,
         validate_identifier,
@@ -745,6 +753,199 @@ def write_active_pins(
     return uri
 
 
+def _coerce_utc_datetime(value: Any) -> datetime | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def _list_existing_tables(ch_client, database: str) -> set[str]:
+    res = ch_client.query(f"SELECT name FROM system.tables WHERE database = '{database}'")
+    rows = getattr(res, "result_rows", None) or []
+    return {str(r[0]) for r in rows if r}
+
+
+def verify_active_generation_ready(ch_client, database: str = "wiki_obs") -> dict[str, Any]:
+    """Verify an active COMMITTED generation and all 5 physical tables exist in ClickHouse."""
+    database = validate_identifier(database)
+    gen = resolve_active_generation(ch_client, database=database)
+    if gen is None:
+        raise RuntimeError(f"ClickHouse database {database!r} has no COMMITTED active generation.")
+    prefix = str(gen.get("table_prefix") or "")
+    existing = _list_existing_tables(ch_client, database)
+    expected = [f"{prefix}{short}" for short in GENERATION_TABLE_SHORTS]
+    missing = [name for name in expected if name not in existing]
+    if missing:
+        raise RuntimeError(
+            f"Active generation {gen['generation_id']} in {database!r} is missing tables: {missing}"
+        )
+    return {
+        "status": "ready",
+        "generation_id": gen["generation_id"],
+        "run_id": gen["run_id"],
+        "table_prefix": prefix,
+        "tables_verified": len(expected),
+    }
+
+
+def _compute_retained_and_expired_generations(
+    ch_client,
+    *,
+    database: str,
+    log_table: str,
+    retain_generations: int,
+    gc_grace_seconds: int,
+    now_utc: datetime | None,
+    stream_only: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    if stream_only or log_table == "stream_publication_log":
+        _, ranked = rank_stream_generations(
+            fetch_stream_publication_rows(ch_client, database=database)
+        )
+    else:
+        ranked = rank_batch_generations(
+            fetch_batch_publication_rows(ch_client, database=database)
+        )
+
+    now = now_utc or datetime.now(timezone.utc)
+    seen: set[str] = set()
+    generations: list[dict[str, Any]] = []
+    for row in ranked:
+        gid = str(row.get("generation_id") or "")
+        pref_str = str(row.get("table_prefix") or "")
+        if not gid or not pref_str or gid in seen:
+            continue
+        if stream_only and not pref_str.startswith("stream_pub_"):
+            continue
+        seen.add(gid)
+        generations.append(
+            {
+                "generation_id": gid,
+                "run_id": str(row.get("run_id") or ""),
+                "table_prefix": pref_str,
+                "published_at": row.get("published_at"),
+                "snapshots_json": row.get("snapshots_json"),
+            }
+        )
+
+    retained: list[dict[str, Any]] = []
+    expired: list[dict[str, Any]] = []
+    keep_n = max(1, int(retain_generations))
+    for idx, gen in enumerate(generations):
+        pub_dt = _coerce_utc_datetime(gen["published_at"])
+        within_grace = (
+            gc_grace_seconds > 0
+            and pub_dt is not None
+            and (now - pub_dt).total_seconds() < gc_grace_seconds
+        )
+        if idx < keep_n or within_grace:
+            retained.append(gen)
+        else:
+            expired.append(gen)
+    return retained, expired
+
+
+def _gc_generations_common(
+    ch_client,
+    *,
+    database: str,
+    log_table: str,
+    table_shorts: tuple[str, ...],
+    retain_generations: int,
+    gc_grace_seconds: int,
+    s3_client: Any,
+    bucket: str,
+    warehouse_prefix: str,
+    now_utc: datetime | None,
+    stream_only: bool,
+) -> list[str]:
+    database = validate_identifier(database)
+    retained, expired = _compute_retained_and_expired_generations(
+        ch_client,
+        database=database,
+        log_table=log_table,
+        retain_generations=retain_generations,
+        gc_grace_seconds=gc_grace_seconds,
+        now_utc=now_utc,
+        stream_only=stream_only,
+    )
+    existing_tables = _list_existing_tables(ch_client, database)
+    dropped_prefixes: list[str] = []
+
+    for gen in expired:
+        prefix = gen["table_prefix"]
+        tables_to_drop = [f"{prefix}{short}" for short in table_shorts if f"{prefix}{short}" in existing_tables]
+        if not tables_to_drop:
+            continue
+        for full_short in tables_to_drop:
+            ch_client.command(f"DROP TABLE IF EXISTS {database}.{full_short}")
+            existing_tables.discard(full_short)
+        dropped_prefixes.append(prefix)
+        logger.info("GC dropped expired generation tables for %s (%s)", gen["generation_id"], prefix)
+
+    if s3_client is not None and bucket:
+        pin_fn = write_stream_active_pins if stream_only else write_active_pins
+        pin_fn(
+            s3_client=s3_client,
+            bucket=bucket,
+            warehouse_prefix=warehouse_prefix,
+            retained_generations=retained,
+        )
+
+    return dropped_prefixes
+
+
+def reconcile_active_pins(
+    ch_client,
+    s3_client,
+    bucket: str,
+    warehouse_prefix: str = "iceberg-warehouse",
+    database: str = "wiki_obs",
+    retain_generations: int = 5,
+    gc_grace_seconds: int = 3600,
+    now_utc: datetime | None = None,
+    stream: bool = False,
+) -> dict[str, Any]:
+    """Recompute retained committed generations from ClickHouse and rewrite active pins without reloading tables."""
+    database = validate_identifier(database)
+    retained, _ = _compute_retained_and_expired_generations(
+        ch_client,
+        database=database,
+        log_table="stream_publication_log" if stream else "publication_log",
+        retain_generations=retain_generations,
+        gc_grace_seconds=gc_grace_seconds,
+        now_utc=now_utc,
+        stream_only=stream,
+    )
+    pin_fn = write_stream_active_pins if stream else write_active_pins
+    pins_uri = pin_fn(
+        s3_client=s3_client,
+        bucket=bucket,
+        warehouse_prefix=warehouse_prefix,
+        retained_generations=retained,
+    )
+    return {
+        "status": "ok",
+        "stream": stream,
+        "pins_uri": pins_uri,
+        "retained_generations": [g["generation_id"] for g in retained],
+        "retained_count": len(retained),
+    }
+
+
 def gc_old_generations(
     ch_client,
     database: str = "wiki_obs",
@@ -755,65 +956,20 @@ def gc_old_generations(
     warehouse_prefix: str = "iceberg-warehouse",
     now_utc: datetime | None = None,
 ) -> list[str]:
-    """Drop generation tables older than both `retain_generations` and `gc_grace_seconds`."""
-    rows = (
-        ch_client.query(
-            f"""
-            SELECT generation_id, run_id, table_prefix, published_at, snapshots_json
-            FROM {database}.publication_log
-            WHERE status = 'COMMITTED' AND table_prefix != '' AND generation_id != ''
-            ORDER BY published_at DESC
-            """
-        ).result_rows
-        or []
+    """Drop existing generation tables older than both `retain_generations` and `gc_grace_seconds`."""
+    return _gc_generations_common(
+        ch_client,
+        database=database,
+        log_table="publication_log",
+        table_shorts=GENERATION_TABLE_SHORTS,
+        retain_generations=retain_generations,
+        gc_grace_seconds=gc_grace_seconds,
+        s3_client=s3_client,
+        bucket=bucket,
+        warehouse_prefix=warehouse_prefix,
+        now_utc=now_utc,
+        stream_only=False,
     )
-    now = now_utc or datetime.now(timezone.utc)
-    seen: set[str] = set()
-    generations: list[dict[str, Any]] = []
-    for gen_id, run_id, prefix, pub_at, snaps in rows:
-        gid = str(gen_id)
-        if gid in seen:
-            continue
-        seen.add(gid)
-        generations.append(
-            {
-                "generation_id": gid,
-                "run_id": str(run_id),
-                "table_prefix": str(prefix),
-                "published_at": pub_at,
-                "snapshots_json": snaps,
-            }
-        )
-
-    retained: list[dict[str, Any]] = []
-    dropped_prefixes: list[str] = []
-    keep_n = max(1, int(retain_generations))
-
-    for idx, gen in enumerate(generations):
-        pub_dt = gen["published_at"]
-        within_grace = False
-        if isinstance(pub_dt, datetime):
-            dt_utc = pub_dt if pub_dt.tzinfo is not None else pub_dt.replace(tzinfo=timezone.utc)
-            within_grace = (now - dt_utc).total_seconds() < gc_grace_seconds
-
-        if idx < keep_n or within_grace:
-            retained.append(gen)
-        else:
-            prefix = gen["table_prefix"]
-            for short in GENERATION_TABLE_SHORTS:
-                ch_client.command(f"DROP TABLE IF EXISTS {database}.{prefix}{short}")
-            dropped_prefixes.append(prefix)
-            logger.info("GC dropped expired generation tables for %s (%s)", gen["generation_id"], prefix)
-
-    if s3_client is not None and bucket:
-        write_active_pins(
-            s3_client=s3_client,
-            bucket=bucket,
-            warehouse_prefix=warehouse_prefix,
-            retained_generations=retained,
-        )
-
-    return dropped_prefixes
 
 
 def _copy_untouched_partitions(
@@ -1063,64 +1219,20 @@ def gc_old_stream_generations(
     warehouse_prefix: str = "iceberg-warehouse",
     now_utc: datetime | None = None,
 ) -> list[str]:
-    """Drop expired stream_pub_* generation tables without ever touching batch pub_* tables."""
-    rows = (
-        ch_client.query(
-            f"""
-            SELECT generation_id, run_id, table_prefix, published_at, snapshots_json
-            FROM {database}.stream_publication_log
-            WHERE status = 'COMMITTED' AND table_prefix != '' AND generation_id != ''
-            ORDER BY published_at DESC
-            """
-        ).result_rows
-        or []
+    """Drop existing stream_pub_* generation tables without ever touching batch pub_* tables."""
+    return _gc_generations_common(
+        ch_client,
+        database=database,
+        log_table="stream_publication_log",
+        table_shorts=STREAM_GENERATION_TABLE_SHORTS,
+        retain_generations=retain_generations,
+        gc_grace_seconds=gc_grace_seconds,
+        s3_client=s3_client,
+        bucket=bucket,
+        warehouse_prefix=warehouse_prefix,
+        now_utc=now_utc,
+        stream_only=True,
     )
-    now = now_utc or datetime.now(timezone.utc)
-    seen: set[str] = set()
-    generations: list[dict[str, Any]] = []
-    for gen_id, run_id, prefix, pub_at, snaps in rows:
-        gid = str(gen_id)
-        if gid in seen or not str(prefix).startswith("stream_pub_"):
-            continue
-        seen.add(gid)
-        generations.append(
-            {
-                "generation_id": gid,
-                "run_id": str(run_id),
-                "table_prefix": str(prefix),
-                "published_at": pub_at,
-                "snapshots_json": snaps,
-            }
-        )
-
-    retained: list[dict[str, Any]] = []
-    dropped_prefixes: list[str] = []
-    keep_n = max(1, int(retain_generations))
-
-    for idx, gen in enumerate(generations):
-        pub_dt = gen["published_at"]
-        within_grace = False
-        if isinstance(pub_dt, datetime):
-            dt_utc = pub_dt if pub_dt.tzinfo is not None else pub_dt.replace(tzinfo=timezone.utc)
-            within_grace = (now - dt_utc).total_seconds() < gc_grace_seconds
-
-        if idx < keep_n or within_grace:
-            retained.append(gen)
-        else:
-            prefix = gen["table_prefix"]
-            for short in STREAM_GENERATION_TABLE_SHORTS:
-                ch_client.command(f"DROP TABLE IF EXISTS {database}.{prefix}{short}")
-            dropped_prefixes.append(prefix)
-
-    if s3_client is not None and bucket:
-        write_stream_active_pins(
-            s3_client=s3_client,
-            bucket=bucket,
-            warehouse_prefix=warehouse_prefix,
-            retained_generations=retained,
-        )
-
-    return dropped_prefixes
 
 
 def _stream_window_dates(manifest: dict[str, Any]) -> list[date]:

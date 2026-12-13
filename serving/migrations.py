@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import argparse
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 import logging
 import os
@@ -282,10 +282,40 @@ def validate_table_prefix(table_prefix: str) -> str:
     return table_prefix
 
 
-def resolve_active_generation(
+_EPOCH_MIN = datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _parse_utc_dt(value: Any) -> datetime | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def _pub_sort_key(row: dict[str, Any]) -> tuple[datetime, str, str]:
+    return (
+        _parse_utc_dt(row.get("published_at")) or _EPOCH_MIN,
+        str(row.get("generation_id") or ""),
+        str(row.get("run_id") or ""),
+    )
+
+
+def fetch_batch_publication_rows(
     ch_client, database: str = "wiki_obs"
-) -> dict[str, Any] | None:
-    """Return the latest COMMITTED publication generation pointer (or None if empty)."""
+) -> list[dict[str, Any]]:
+    """Fetch COMMITTED and ROLLBACK rows from `publication_log`."""
     database = validate_identifier(database)
     res = ch_client.query(
         f"""
@@ -305,34 +335,83 @@ def resolve_active_generation(
             status,
             snapshots_json
         FROM {database}.publication_log
-        WHERE status = 'COMMITTED'
-        ORDER BY published_at DESC
-        LIMIT 1
+        WHERE status IN ('COMMITTED', 'ROLLBACK')
+        ORDER BY published_at DESC, generation_id DESC, run_id DESC
         """
     )
-    rows = getattr(res, "result_rows", None)
+    rows = getattr(res, "result_rows", None) or []
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        run_id = str(r[0])
+        out.append(
+            {
+                "run_id": run_id,
+                "generation_id": str(r[1] or (run_id if str(r[12]) == "COMMITTED" else "")),
+                "table_prefix": str(r[2] or ""),
+                "published_at": r[3],
+                "start_date": str(r[4]),
+                "end_date": str(r[5]),
+                "cutoff_hour": str(r[6] or ""),
+                "publication_status": str(r[7] or ""),
+                "coverage_status": str(r[8] or ""),
+                "expected_hours": int(r[9] or 0),
+                "available_hours": int(r[10] or 0),
+                "manifest_uri": str(r[11] or ""),
+                "status": str(r[12]),
+                "snapshots_json": str(r[13] or "{}"),
+            }
+        )
+    return out
+
+
+def rank_batch_generations(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Rank committed batch generations by rollback epoch, cutoff_hour DESC, then publication tie-breakers."""
     if not rows:
+        return []
+    chrono = sorted(rows, key=_pub_sort_key)
+    epoch = 0
+    committed_with_epoch: list[tuple[int, dict[str, Any]]] = []
+    for row in chrono:
+        status = str(row.get("status") or "")
+        if status == "ROLLBACK":
+            epoch += 1
+            continue
+        if status == "COMMITTED":
+            committed_with_epoch.append((epoch, row))
+
+    committed_with_epoch.sort(
+        key=lambda item: (
+            item[0],
+            _parse_utc_dt(item[1].get("cutoff_hour")) is not None,
+            _parse_utc_dt(item[1].get("cutoff_hour")) or _EPOCH_MIN,
+            _pub_sort_key(item[1]),
+        ),
+        reverse=True,
+    )
+
+    ranked: list[dict[str, Any]] = []
+    seen_gids: set[str] = set()
+    for _, row in committed_with_epoch:
+        gid = str(row.get("generation_id") or "")
+        if gid:
+            if gid in seen_gids:
+                continue
+            seen_gids.add(gid)
+        ranked.append(row)
+    return ranked
+
+
+def resolve_active_generation(
+    ch_client, database: str = "wiki_obs"
+) -> dict[str, Any] | None:
+    """Return the active COMMITTED publication generation pointer (or None if empty)."""
+    rows = fetch_batch_publication_rows(ch_client, database=database)
+    ranked = rank_batch_generations(rows)
+    if not ranked:
         return None
-    r = rows[0]
-    prefix = validate_table_prefix(str(r[2] or ""))
-    run_id = str(r[0])
-    gen_id = str(r[1] or run_id)
-    return {
-        "run_id": run_id,
-        "generation_id": gen_id,
-        "table_prefix": prefix,
-        "published_at": r[3],
-        "start_date": str(r[4]),
-        "end_date": str(r[5]),
-        "cutoff_hour": str(r[6] or ""),
-        "publication_status": str(r[7] or ""),
-        "coverage_status": str(r[8] or ""),
-        "expected_hours": int(r[9] or 0),
-        "available_hours": int(r[10] or 0),
-        "manifest_uri": str(r[11] or ""),
-        "status": str(r[12]),
-        "snapshots_json": str(r[13] or "{}"),
-    }
+    best = dict(ranked[0])
+    best["table_prefix"] = validate_table_prefix(str(best.get("table_prefix") or ""))
+    return best
 
 
 def _inspect_database(ch_client, database: str) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, str]]]:
@@ -892,10 +971,10 @@ def ensure_stream_serving_schema(ch_client, database: str = "wiki_obs") -> None:
         ch_client.command(get_stream_create_sql(database, tbl))
 
 
-def resolve_active_stream_generation(
+def fetch_stream_publication_rows(
     ch_client, database: str = "wiki_obs"
-) -> dict[str, Any] | None:
-    """Return latest active COMMITTED stream generation, or None if disabled/absent."""
+) -> list[dict[str, Any]]:
+    """Fetch all rows from `stream_publication_log` (empty list if table does not exist)."""
     database = validate_identifier(database)
     try:
         res = ch_client.query(
@@ -920,45 +999,103 @@ def resolve_active_stream_generation(
                 status,
                 snapshots_json
             FROM {database}.stream_publication_log
-            ORDER BY published_at DESC
-            LIMIT 1
+            ORDER BY published_at DESC, generation_id DESC, run_id DESC
             """
         )
     except Exception as exc:
         msg = f"{type(exc).__name__}: {exc}".lower()
         if "unknown_table" in msg or "doesn't exist" in msg or "does not exist" in msg or "code: 60" in msg:
-            return None
+            return []
         raise
-    rows = getattr(res, "result_rows", None)
+    rows = getattr(res, "result_rows", None) or []
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        run_id = str(r[0])
+        status = str(r[16] or "")
+        out.append(
+            {
+                "run_id": run_id,
+                "session_id": str(r[1] or ""),
+                "generation_id": str(r[2] or (run_id if status == "COMMITTED" else "")),
+                "table_prefix": str(r[3] or ""),
+                "published_at": r[4],
+                "start_hour": str(r[5] or ""),
+                "end_hour": str(r[6] or ""),
+                "cutoff_hour": str(r[7] or ""),
+                "publication_status": str(r[8] or "provisional"),
+                "coverage_scope": str(r[9] or "full"),
+                "expected_hours": int(r[10] or 0),
+                "complete_hours": int(r[11] or 0),
+                "in_progress_hours": int(r[12] or 0),
+                "missing_hours": int(r[13] or 0),
+                "zero_view_hours": int(r[14] or 0),
+                "manifest_uri": str(r[15] or ""),
+                "status": status,
+                "snapshots_json": str(r[17] or "{}"),
+            }
+        )
+    return out
+
+
+def rank_stream_generations(
+    rows: list[dict[str, Any]],
+) -> tuple[bool, list[dict[str, Any]]]:
+    """Return `(is_disabled, ranked_generations)` ordered by session segment, cutoff_hour DESC, then publication time."""
     if not rows:
+        return False, []
+    chrono = sorted(rows, key=_pub_sort_key)
+    is_disabled = str(chrono[-1].get("status") or "") == "DISABLED"
+
+    segment_id = 0
+    prev_committed_session: str | None = None
+    committed_with_segment: list[tuple[int, dict[str, Any]]] = []
+    for row in chrono:
+        status = str(row.get("status") or "")
+        if status in ("DISABLED", "ROLLBACK"):
+            segment_id += 1
+            prev_committed_session = None
+            continue
+        if status != "COMMITTED":
+            continue
+        sess = str(row.get("session_id") or "")
+        if prev_committed_session is not None and sess != prev_committed_session:
+            segment_id += 1
+        prev_committed_session = sess
+        committed_with_segment.append((segment_id, row))
+
+    committed_with_segment.sort(
+        key=lambda item: (
+            item[0],
+            _parse_utc_dt(item[1].get("cutoff_hour")) is not None,
+            _parse_utc_dt(item[1].get("cutoff_hour")) or _EPOCH_MIN,
+            _pub_sort_key(item[1]),
+        ),
+        reverse=True,
+    )
+
+    ranked: list[dict[str, Any]] = []
+    seen_gids: set[str] = set()
+    for _, row in committed_with_segment:
+        gid = str(row.get("generation_id") or "")
+        if gid:
+            if gid in seen_gids:
+                continue
+            seen_gids.add(gid)
+        ranked.append(row)
+    return is_disabled, ranked
+
+
+def resolve_active_stream_generation(
+    ch_client, database: str = "wiki_obs"
+) -> dict[str, Any] | None:
+    """Return active COMMITTED stream generation, or None if disabled/absent."""
+    rows = fetch_stream_publication_rows(ch_client, database=database)
+    is_disabled, ranked = rank_stream_generations(rows)
+    if is_disabled or not ranked:
         return None
-    r = rows[0]
-    status = str(r[16] or "")
-    if status != "COMMITTED":
-        return None
-    prefix = validate_table_prefix(str(r[3] or ""))
-    run_id = str(r[0])
-    gen_id = str(r[2] or run_id)
-    return {
-        "run_id": run_id,
-        "session_id": str(r[1] or ""),
-        "generation_id": gen_id,
-        "table_prefix": prefix,
-        "published_at": r[4],
-        "start_hour": str(r[5] or ""),
-        "end_hour": str(r[6] or ""),
-        "cutoff_hour": str(r[7] or ""),
-        "publication_status": str(r[8] or "provisional"),
-        "coverage_scope": str(r[9] or "full"),
-        "expected_hours": int(r[10] or 0),
-        "complete_hours": int(r[11] or 0),
-        "in_progress_hours": int(r[12] or 0),
-        "missing_hours": int(r[13] or 0),
-        "zero_view_hours": int(r[14] or 0),
-        "manifest_uri": str(r[15] or ""),
-        "status": status,
-        "snapshots_json": str(r[17] or "{}"),
-    }
+    best = dict(ranked[0])
+    best["table_prefix"] = validate_table_prefix(str(best.get("table_prefix") or ""))
+    return best
 
 
 def rollback_stream_serving_mode(
@@ -968,7 +1105,15 @@ def rollback_stream_serving_mode(
 ) -> dict[str, Any]:
     """Disable stream serving mode cleanly while preserving all historical batch generations."""
     ensure_stream_serving_schema(ch_client, database=database)
+    existing_rows = fetch_stream_publication_rows(ch_client, database=database)
     now_utc = datetime.now(timezone.utc)
+    max_dt: datetime | None = None
+    for r in existing_rows:
+        dt = _parse_utc_dt(r.get("published_at"))
+        if dt is not None and (max_dt is None or dt > max_dt):
+            max_dt = dt
+    if max_dt is not None and now_utc <= max_dt:
+        now_utc = max_dt + timedelta(seconds=1)
     run_id = f"stream-disable-{now_utc.strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
     ch_client.insert(
         f"{database}.stream_publication_log",
