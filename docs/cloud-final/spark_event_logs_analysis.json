@@ -1,5 +1,5 @@
 {
-  "input": "results/k3s-linode-20261213T021810Z/spark-event-logs",
+  "input": "results/k3s-linode-final/spark-event-logs",
   "applications_analyzed": 41,
   "all_distinct_executor_hosts": [
     "vpc-node-ctrl",
@@ -12,8 +12,8 @@
   "total_memory_spill_bytes": 1587733092377,
   "applications": [
     {
-      "source": "app-20261213033604-0001.inprogress",
-      "app_id": "app-20261213033604-0001",
+      "source": "app-0001.inprogress",
+      "app_id": "app-0001",
       "app_name": "wiki-obs-silver-pageviews",
       "executor_count": 5,
       "distinct_executor_hosts": [
@@ -129,8 +129,8 @@
       ]
     },
     {
-      "source": "app-20261213034729-0002",
-      "app_id": "app-20261213034729-0002",
+      "source": "app-0002",
+      "app_id": "app-0002",
       "app_name": "wiki-obs-silver-pageviews",
       "executor_count": 4,
       "distinct_executor_hosts": [
@@ -273,8 +273,8 @@
       ]
     },
     {
-      "source": "app-20261213035623-0003",
-      "app_id": "app-20261213035623-0003",
+      "source": "app-0003",
+      "app_id": "app-0003",
       "app_name": "wiki-obs-silver-pageviews",
       "executor_count": 4,
       "distinct_executor_hosts": [
@@ -417,8 +417,8 @@
       ]
     },
     {
-      "source": "app-20261213040515-0004",
-      "app_id": "app-20261213040515-0004",
+      "source": "app-0004",
+      "app_id": "app-0004",
       "app_name": "wiki-obs-silver-pageviews",
       "executor_count": 4,
       "distinct_executor_hosts": [
@@ -561,8 +561,8 @@
       ]
     },
     {
-      "source": "app-20261213041430-0005",
-      "app_id": "app-20261213041430-0005",
+      "source": "app-0005",
+      "app_id": "app-0005",
       "app_name": "wiki-obs-silver-pageviews",
       "executor_count": 4,
       "distinct_executor_hosts": [
@@ -705,8 +705,8 @@
       ]
     },
     {
-      "source": "app-20261213042356-0006",
-      "app_id": "app-20261213042356-0006",
+      "source": "app-0006",
+      "app_id": "app-0006",
       "app_name": "wiki-obs-silver-pageviews",
       "executor_count": 4,
       "distinct_executor_hosts": [
@@ -849,8 +849,8 @@
       ]
     },
     {
-      "source": "app-20261213043041-0007",
-      "app_id": "app-20261213043041-0007",
+      "source": "app-0007",
+      "app_id": "app-0007",
       "app_name": "wiki-obs-gold-attention",
       "executor_count": 4,
       "distinct_executor_hosts": [
@@ -1245,8 +1245,8 @@
       ]
     },
     {
-      "source": "app-20261213044323-0008",
-      "app_id": "app-20261213044323-0008",
+      "source": "app-0008",
+      "app_id": "app-0008",
       "app_name": "wiki-obs-gold-attention",
       "executor_count": 4,
       "distinct_executor_hosts": [
@@ -1641,8 +1641,8 @@
       ]
     },
     {
-      "source": "app-20261213045809-0009",
-      "app_id": "app-20261213045809-0009",
+      "source": "app-0009",
+      "app_id": "app-0009",
       "app_name": "wiki-obs-gold-attention",
       "executor_count": 4,
       "distinct_executor_hosts": [
@@ -2037,8 +2037,8 @@
       ]
     },
     {
-      "source": "app-20261213051359-0010",
-      "app_id": "app-20261213051359-0010",
+      "source": "app-0010",
+      "app_id": "app-0010",
       "app_name": "wiki-obs-gold-attention",
       "executor_count": 4,
       "distinct_executor_hosts": [
@@ -2433,8 +2433,8 @@
       ]
     },
     {
-      "source": "app-20261213053021-0011",
-      "app_id": "app-20261213053021-0011",
+      "source": "app-0011",
+      "app_id": "app-0011",
       "app_name": "wiki-obs-gold-attention",
       "executor_count": 4,
       "distinct_executor_hosts": [
@@ -2829,8 +2829,8 @@
       ]
     },
     {
-      "source": "app-20261213054628-0012",
-      "app_id": "app-20261213054628-0012",
+      "source": "app-0012",
+      "app_id": "app-0012",
       "app_name": "wiki-obs-gold-attention",
       "executor_count": 4,
       "distinct_executor_hosts": [
@@ -3225,8 +3225,8 @@
       ]
     },
     {
-      "source": "app-20261213060253-0013",
-      "app_id": "app-20261213060253-0013",
+      "source": "app-0013",
+      "app_id": "app-0013",
       "app_name": "wiki-obs-gold-attention",
       "executor_count": 4,
       "distinct_executor_hosts": [
@@ -3414,8 +3414,8 @@
       ]
     },
     {
-      "source": "app-20261213060501-0014",
-      "app_id": "app-20261213060501-0014",
+      "source": "app-0014",
+      "app_id": "app-0014",
       "app_name": "wiki-obs-verify-boundary",
       "executor_count": 4,
       "distinct_executor_hosts": [
@@ -3513,8 +3513,8 @@
       ]
     },
     {
-      "source": "app-20261213062758-0015",
-      "app_id": "app-20261213062758-0015",
+      "source": "app-0015",
+      "app_id": "app-0015",
       "app_name": "wiki-obs-silver-pageviews",
       "executor_count": 1,
       "distinct_executor_hosts": [
@@ -3645,8 +3645,8 @@
       ]
     },
     {
-      "source": "app-20261213062950-0016",
-      "app_id": "app-20261213062950-0016",
+      "source": "app-0016",
+      "app_id": "app-0016",
       "app_name": "wiki-obs-silver-pageviews",
       "executor_count": 1,
       "distinct_executor_hosts": [
@@ -3795,8 +3795,8 @@
       ]
     },
     {
-      "source": "app-20261213063215-0017",
-      "app_id": "app-20261213063215-0017",
+      "source": "app-0017",
+      "app_id": "app-0017",
       "app_name": "wiki-obs-silver-pageviews",
       "executor_count": 1,
       "distinct_executor_hosts": [
@@ -3945,8 +3945,8 @@
       ]
     },
     {
-      "source": "app-20261213063432-0018",
-      "app_id": "app-20261213063432-0018",
+      "source": "app-0018",
+      "app_id": "app-0018",
       "app_name": "wiki-obs-silver-pageviews",
       "executor_count": 2,
       "distinct_executor_hosts": [
@@ -4096,8 +4096,8 @@
       ]
     },
     {
-      "source": "app-20261213063629-0019",
-      "app_id": "app-20261213063629-0019",
+      "source": "app-0019",
+      "app_id": "app-0019",
       "app_name": "wiki-obs-silver-pageviews",
       "executor_count": 2,
       "distinct_executor_hosts": [
@@ -4247,8 +4247,8 @@
       ]
     },
     {
-      "source": "app-20261213063821-0020",
-      "app_id": "app-20261213063821-0020",
+      "source": "app-0020",
+      "app_id": "app-0020",
       "app_name": "wiki-obs-silver-pageviews",
       "executor_count": 2,
       "distinct_executor_hosts": [
@@ -4398,8 +4398,8 @@
       ]
     },
     {
-      "source": "app-20261213064017-0021",
-      "app_id": "app-20261213064017-0021",
+      "source": "app-0021",
+      "app_id": "app-0021",
       "app_name": "wiki-obs-silver-pageviews",
       "executor_count": 4,
       "distinct_executor_hosts": [
@@ -4551,8 +4551,8 @@
       ]
     },
     {
-      "source": "app-20261213064204-0022",
-      "app_id": "app-20261213064204-0022",
+      "source": "app-0022",
+      "app_id": "app-0022",
       "app_name": "wiki-obs-silver-pageviews",
       "executor_count": 4,
       "distinct_executor_hosts": [
@@ -4704,8 +4704,8 @@
       ]
     },
     {
-      "source": "app-20261213064346-0023",
-      "app_id": "app-20261213064346-0023",
+      "source": "app-0023",
+      "app_id": "app-0023",
       "app_name": "wiki-obs-silver-pageviews",
       "executor_count": 4,
       "distinct_executor_hosts": [
@@ -4857,8 +4857,8 @@
       ]
     },
     {
-      "source": "app-20261213064531-0024",
-      "app_id": "app-20261213064531-0024",
+      "source": "app-0024",
+      "app_id": "app-0024",
       "app_name": "wiki-obs-silver-pageviews",
       "executor_count": 4,
       "distinct_executor_hosts": [
@@ -4992,8 +4992,8 @@
       ]
     },
     {
-      "source": "app-20261213064654-0025",
-      "app_id": "app-20261213064654-0025",
+      "source": "app-0025",
+      "app_id": "app-0025",
       "app_name": "wiki-obs-silver-pageviews",
       "executor_count": 4,
       "distinct_executor_hosts": [
@@ -5145,8 +5145,8 @@
       ]
     },
     {
-      "source": "app-20261213064917-0026",
-      "app_id": "app-20261213064917-0026",
+      "source": "app-0026",
+      "app_id": "app-0026",
       "app_name": "wiki-obs-silver-pageviews",
       "executor_count": 4,
       "distinct_executor_hosts": [
@@ -5307,8 +5307,8 @@
       ]
     },
     {
-      "source": "app-20261213065344-0027",
-      "app_id": "app-20261213065344-0027",
+      "source": "app-0027",
+      "app_id": "app-0027",
       "app_name": "wiki-obs-iceberg-maintenance",
       "executor_count": 4,
       "distinct_executor_hosts": [
@@ -5514,8 +5514,8 @@
       ]
     },
     {
-      "source": "app-20261213065413-0028",
-      "app_id": "app-20261213065413-0028",
+      "source": "app-0028",
+      "app_id": "app-0028",
       "app_name": "wiki-obs-silver-pageviews",
       "executor_count": 4,
       "distinct_executor_hosts": [
@@ -5658,8 +5658,8 @@
       ]
     },
     {
-      "source": "app-20261213065811-0029",
-      "app_id": "app-20261213065811-0029",
+      "source": "app-0029",
+      "app_id": "app-0029",
       "app_name": "wiki-obs-silver-pageviews",
       "executor_count": 4,
       "distinct_executor_hosts": [
@@ -5802,8 +5802,8 @@
       ]
     },
     {
-      "source": "app-20261213070211-0030",
-      "app_id": "app-20261213070211-0030",
+      "source": "app-0030",
+      "app_id": "app-0030",
       "app_name": "wiki-obs-bench-storage-layout",
       "executor_count": 4,
       "distinct_executor_hosts": [
@@ -6171,8 +6171,8 @@
       ]
     },
     {
-      "source": "app-20261213070352-0031",
-      "app_id": "app-20261213070352-0031",
+      "source": "app-0031",
+      "app_id": "app-0031",
       "app_name": "wiki-obs-bench-compute-optimization",
       "executor_count": 4,
       "distinct_executor_hosts": [
@@ -7602,8 +7602,8 @@
       ]
     },
     {
-      "source": "app-20261213073839-0032",
-      "app_id": "app-20261213073839-0032",
+      "source": "app-0032",
+      "app_id": "app-0032",
       "app_name": "wiki-obs-stream-pageviews",
       "executor_count": 3,
       "distinct_executor_hosts": [
@@ -12902,8 +12902,8 @@
       ]
     },
     {
-      "source": "app-20261213075153-0033",
-      "app_id": "app-20261213075153-0033",
+      "source": "app-0033",
+      "app_id": "app-0033",
       "app_name": "wiki-obs-verify-parity",
       "executor_count": 3,
       "distinct_executor_hosts": [
@@ -12964,8 +12964,8 @@
       ]
     },
     {
-      "source": "app-20261213075228-0034",
-      "app_id": "app-20261213075228-0034",
+      "source": "app-0034",
+      "app_id": "app-0034",
       "app_name": "wiki-obs-stream-pageviews",
       "executor_count": 3,
       "distinct_executor_hosts": [
@@ -24645,8 +24645,8 @@
       ]
     },
     {
-      "source": "app-20261213081239-0035",
-      "app_id": "app-20261213081239-0035",
+      "source": "app-0035",
+      "app_id": "app-0035",
       "app_name": "wiki-obs-stream-pageviews",
       "executor_count": 4,
       "distinct_executor_hosts": [
@@ -25922,8 +25922,8 @@
       ]
     },
     {
-      "source": "app-20261213081552-0036",
-      "app_id": "app-20261213081552-0036",
+      "source": "app-0036",
+      "app_id": "app-0036",
       "app_name": "wiki-obs-verify-streaming-recovery",
       "executor_count": 3,
       "distinct_executor_hosts": [
@@ -26119,8 +26119,8 @@
       ]
     },
     {
-      "source": "app-20261213081632-0037.inprogress",
-      "app_id": "app-20261213081632-0037",
+      "source": "app-0037.inprogress",
+      "app_id": "app-0037",
       "app_name": "wiki-obs-stream-pageviews",
       "executor_count": 3,
       "distinct_executor_hosts": [
@@ -26144,8 +26144,8 @@
       "stages": []
     },
     {
-      "source": "app-20261213081753-0038",
-      "app_id": "app-20261213081753-0038",
+      "source": "app-0038",
+      "app_id": "app-0038",
       "app_name": "wiki-obs-stream-pageviews",
       "executor_count": 3,
       "distinct_executor_hosts": [
@@ -26944,8 +26944,8 @@
       ]
     },
     {
-      "source": "app-20261213082056-0039",
-      "app_id": "app-20261213082056-0039",
+      "source": "app-0039",
+      "app_id": "app-0039",
       "app_name": "wiki-obs-verify-streaming-recovery",
       "executor_count": 3,
       "distinct_executor_hosts": [
@@ -27141,8 +27141,8 @@
       ]
     },
     {
-      "source": "app-20261213082142-0040.inprogress",
-      "app_id": "app-20261213082142-0040",
+      "source": "app-0040.inprogress",
+      "app_id": "app-0040",
       "app_name": "wiki-obs-stream-pageviews",
       "executor_count": 3,
       "distinct_executor_hosts": [
@@ -27194,8 +27194,8 @@
       ]
     },
     {
-      "source": "app-20261213082650-0041",
-      "app_id": "app-20261213082650-0041",
+      "source": "app-0041",
+      "app_id": "app-0041",
       "app_name": "wiki-obs-stream-pageviews",
       "executor_count": 3,
       "distinct_executor_hosts": [

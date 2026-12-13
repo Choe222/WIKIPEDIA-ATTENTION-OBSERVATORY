@@ -1,5 +1,5 @@
 
-### Streaming Failure Recovery Verification (`k3s-linode-20261213T021810Z-e05-worker`)
+### Streaming Failure Recovery Verification (`k3s-linode-final-e05-worker`)
 
 | Metric | Value |
 | :--- | :--- |
@@ -10,11 +10,11 @@
 | Total Views | 21694 |
 | Distinct UTC Hours | 1 |
 | Batch ID Range | 0..1 (2 distinct) |
-| Checkpoint Offsets (`k3s-linode-20261213T021810Z-e05-worker`) | [0, 1] |
-| Checkpoint Commits (`k3s-linode-20261213T021810Z-e05-worker`) | [0, 1] |
+| Checkpoint Offsets (`k3s-linode-final-e05-worker`) | [0, 1] |
+| Checkpoint Commits (`k3s-linode-final-e05-worker`) | [0, 1] |
 | Events Table | `lakehouse.streaming.e05_worker_events` |
 | Events Distinct Keys | 10000 |
 | Events Total Views | 21694 |
 | Events Mismatched Keys | 0 |
 | Measured Recovery Seconds | 131.00s |
-2026-12-13 08:16:24,020 INFO Verification PASSED (all ground-truth & checkpoint invariants satisfied)
+INFO Verification PASSED (all ground-truth & checkpoint invariants satisfied)

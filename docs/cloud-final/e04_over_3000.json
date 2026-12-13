@@ -1,6 +1,6 @@
 {
   "bucket": "example-bucket",
-  "completed_at": "2026-12-13T08:04:48.343038+00:00",
+  "completed_at": null,
   "end_hour": "2026-11-01T02:00:00Z",
   "hours": [
     {
@@ -21,11 +21,11 @@
     }
   ],
   "rate_limit": 3000.0,
-  "run_id": "k3s-linode-20261213T021810Z-e04-over_3000",
+  "run_id": "k3s-linode-final-e04-over_3000",
   "source_revision": 1,
   "speedup_factor": 0.0,
   "start_hour": "2026-11-01T02:00:00Z",
-  "started_at": "2026-12-13T08:02:47.925667+00:00",
-  "topic": "wiki.stream.e04sust.k3s-linode-20261213T021810Z",
+  "started_at": null,
+  "topic": "wiki.stream.e04sust.k3s-linode-final",
   "total_delivered": 360000
 }

@@ -114,7 +114,7 @@ def main():
             pts = [r for r in lags if r['stage'] == st_name]
             if pts:
                 axes[0].plot([(r['ts'] - t0) / 60.0 for r in pts], [r['backlog'] for r in pts], label=lbl, color=col)
-        axes[0].set(xlabel='Elapsed stage trace (min)', ylabel='Uncommitted Kafka backlog (events)', title='E04: Sustained rate backlog dynamics')
+        axes[0].set(xlabel='Elapsed stage trace (min)', ylabel='Estimated backlog (events)', title='E04: Finite replay trials')
         axes[0].legend()
         x = range(len(stages))
         axes[1].bar([i - 0.18 for i in x], [s['producer_sec'] for s in stages], 0.35, color=blue, label='Replay duration (s)')
@@ -151,7 +151,7 @@ def main():
         ax.bar([i[0] for i in e05_items], [i[1] for i in e05_items], color=[i[2] for i in e05_items])
         for idx, (_, val, _) in enumerate(e05_items):
             ax.text(idx, val + 2.5, f'{val:.0f}s', ha='center', fontweight='bold')
-        ax.set(title='E05 Isolated k3s Fault Recovery (Worker & Driver Exact-Once; Broker Limit)', ylabel='Seconds (fault -> recovery)', ylim=(0, max(i[1] for i in e05_items) * 1.2))
+        ax.set(title='E05: Observation windows after fault injection', ylabel='Seconds to observation end', ylim=(0, max(i[1] for i in e05_items) * 1.2))
         save(fig, 'e05_recovery')
     else:
         data = read('e05_recovery.json')

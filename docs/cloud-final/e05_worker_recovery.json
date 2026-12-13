@@ -1,1 +1,1 @@
-{"kind":"worker","fault_ts":1797149616,"restart_ts":1797149622,"end_ts":1797149747,"recovery_sec":131,"verify_rc":0}
+{"kind":"worker","fault_ts":0,"restart_ts":6,"end_ts":131,"recovery_sec":131,"verify_rc":0}

@@ -1,0 +1,7 @@
+trial,batch,offsets_sec,commit_sec,duration_ms,input_rows,state_rows,start_offset_sum,end_offset_sum,latest_offset_sum,max_offsets_behind_latest,offset_rename_logged,commit_rename_logged
+worker,0,-4,58,65704,950,704,0,704,704,0,1,1
+worker,1,59,129,71491,9297,10001,704,10001,10001,0,1,1
+driver,0,-7,57,9402,0,0,0,0,0,0,1,1
+driver,1,59,135,78462,10001,10001,0,10001,10001,0,1,1
+driver,2,137,140,4400,0,10001,10001,10001,10001,0,1,1
+broker,0,-5,7,16479,0,0,0,0,0,0,1,1

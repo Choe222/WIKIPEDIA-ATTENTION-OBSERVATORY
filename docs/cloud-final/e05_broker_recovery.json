@@ -1,1 +1,1 @@
-{"kind":"broker","fault_ts":1797150471,"restart_ts":1797150483,"end_ts":1797150513,"recovery_sec":42,"verify_rc":1}
+{"kind":"broker","fault_ts":0,"restart_ts":12,"end_ts":42,"recovery_sec":42,"verify_rc":1}
