@@ -2221,6 +2221,59 @@ def test_task_item3_post_commit_pin_failure_isolated_and_reconcilable(monkeypatc
     pins_doc = json.loads(s3.objects[("bkt", "iceberg-warehouse/manifests/serving/active_pins.json")].decode())
     assert [g["generation_id"] for g in pins_doc["retained_generations"]] == [res["generation_id"]]
 
+    # Stream: pin failure AND post-commit system.tables metrics failure still commit & feed coordinator
+    orig_query = ch.query
+
+    def _query_fail_stream_bytes(sql: str, parameters=None):
+        if "coalesce(sum(total_bytes), 0)" in sql:
+            raise RuntimeError("transient ClickHouse metrics query timeout")
+        return orig_query(sql, parameters=parameters)
+
+    monkeypatch.setattr(ch, "query", _query_fail_stream_bytes)
+    s3.fail_pins = True
+    monkeypatch.setattr(loader, "sync_table", lambda **_kw: 5)
+    stream_manifest = {
+        "schema_version": 1,
+        "source_mode": "stream",
+        "status": "COMMITTED",
+        "publication_status": "provisional",
+        "run_id": "stream-pin-fail-1",
+        "session_id": "s1",
+        "published_at": "2026-11-16T16:05:00Z",
+        "catalog_type": "hadoop",
+        "warehouse_root": "s3://bkt/iceberg-warehouse",
+        "tables": {
+            "hourly_traffic_summary": {"table": "lakehouse.streaming.hourly_traffic_summary", "snapshot_id": 501},
+            "pageviews_hourly_top": {"table": "lakehouse.streaming.pageviews_hourly_top", "snapshot_id": 502},
+        },
+        "event_time_range": {"start_hour": "2026-11-16T16:00:00Z", "end_hour": "2026-11-16T16:00:00Z"},
+        "cutoff_hour": "2026-11-16T16:00:00Z",
+        "coverage": {"expected_hours": 1, "complete_hours": 1, "in_progress_hours": 0, "missing_hours": 0, "zero_view_hours": 0, "coverage_scope": "full"},
+        "source_versions": {},
+    }
+    sp = _import_with_stubs("serving.stream_publisher", _make_serving_stubs())
+
+    coord = sp.StreamPublisherCoordinator(
+        manifest_loader=lambda: stream_manifest,
+        publish_fn=lambda m: loader.publish_stream_generation_atomically(
+            s3_client=s3, ch_client=ch, bucket="bkt", region="ap-southeast-2", manifest=m, database=db
+        ),
+    )
+    first = coord.poll_once()
+    assert first["status"] == "committed"
+    assert first["committed"] is True
+    assert first["post_commit_ok"] is False
+    assert first["pin_sync_status"] == "failed"
+    assert len(first["post_commit_warnings"]) == 2
+    second = coord.poll_once()
+    assert second["status"] == "noop"
+
+    # Reconcile stream pins afterwards
+    s3.fail_pins = False
+    assert loader.main(["--bucket", "bkt", "--database", db, "--reconcile-pins", "--stream-pins"]) == 0
+    assert ("bkt", "iceberg-warehouse/manifests/serving/stream_active_pins.json") in s3.objects
+
+
 def test_task_item4_serialization_cutoff_monotonicity_and_tiebreaker(monkeypatch):
     import threading
     import time
@@ -2419,6 +2472,184 @@ def test_task_item6_gc_skips_already_dropped_tables_and_preserves_history():
     assert dropped_s2 == []
     assert [c for c in ch.commands[cmds_after_s1:] if c.startswith("DROP TABLE")] == []
     assert len(ch.tables[db]["stream_publication_log"]["rows"]) == 2
+
+
+def test_diff_finding_b_new_session_b15_and_b35_after_b35_active(monkeypatch):
+    loader = _import_loader()
+    ch = _StatefulFakeClickHouse()
+    db = "wiki_obs_sess_scope"
+    loader.ensure_clickhouse_schema(ch, database=db)
+    monkeypatch.setattr(loader, "sync_table", lambda **_kw: 5)
+
+    def _smanifest(run_id: str, session_id: str, cutoff: str, snap_a: int, snap_b: int) -> dict:
+        return {
+            "schema_version": 1,
+            "source_mode": "stream",
+            "status": "COMMITTED",
+            "publication_status": "provisional",
+            "run_id": run_id,
+            "session_id": session_id,
+            "published_at": "2026-11-16T16:05:00Z",
+            "catalog_type": "hadoop",
+            "warehouse_root": "s3://bkt/iceberg-warehouse",
+            "tables": {
+                "hourly_traffic_summary": {"table": "lakehouse.streaming.hourly_traffic_summary", "snapshot_id": snap_a},
+                "pageviews_hourly_top": {"table": "lakehouse.streaming.pageviews_hourly_top", "snapshot_id": snap_b},
+            },
+            "event_time_range": {"start_hour": "2026-11-01T00:00:00Z", "end_hour": cutoff},
+            "cutoff_hour": cutoff,
+            "coverage": {"expected_hours": 3, "complete_hours": 2, "in_progress_hours": 0, "missing_hours": 0, "zero_view_hours": 0, "coverage_scope": "subset"},
+            "source_versions": {},
+        }
+
+    sp = _import_with_stubs("serving.stream_publisher", _make_serving_stubs())
+    active_manifest: dict = {}
+    coord = sp.StreamPublisherCoordinator(
+        manifest_loader=lambda: active_manifest,
+        publish_fn=lambda m: loader.publish_stream_generation_atomically(
+            s3_client=None, ch_client=ch, bucket="bkt", region="ap-southeast-2", manifest=m, database=db
+        ),
+    )
+
+    # 1. Baseline session "accept" publishes b35 (02:00Z, snapshots 501/502)
+    b35_accept = _smanifest("stream-accept-b35", "accept", "2026-11-01T02:00:00Z", 501, 502)
+    active_manifest = b35_accept
+    r_base = coord.poll_once()
+    assert r_base["status"] == "committed"
+
+    # 2. Same session going backwards (b35 -> b15) still raises StalePublicationError
+    b15_same_sess = _smanifest("stream-accept-b15", "accept", "2026-11-01T01:00:00Z", 401, 402)
+    with pytest.raises(loader.StalePublicationError, match="backwards cutoff_hour"):
+        loader.publish_stream_generation_atomically(
+            s3_client=None, ch_client=ch, bucket="bkt", region="ap-southeast-2", manifest=b15_same_sess, database=db
+        )
+
+    # 3. New session starting at b15 (01:00Z) commits cleanly even though accept b35 (02:00Z) was active
+    b15_new_sess = _smanifest("stream-new1-b15", "new-session-1", "2026-11-01T01:00:00Z", 401, 402)
+    active_manifest = b15_new_sess
+    r_new_b15 = coord.poll_once()
+    assert r_new_b15["status"] == "committed"
+    assert r_new_b15["session_id"] == "new-session-1"
+
+    # 4. Re-activate accept b35, then a new session starting at b35 (identical snapshots 501/502) commits instead of noop
+    r_accept_again = loader.publish_stream_generation_atomically(
+        s3_client=None, ch_client=ch, bucket="bkt", region="ap-southeast-2", manifest=b35_accept, database=db
+    )
+    assert r_accept_again["status"] == "committed"
+    coord_b35 = sp.StreamPublisherCoordinator(
+        manifest_loader=lambda: active_manifest,
+        publish_fn=lambda m: loader.publish_stream_generation_atomically(
+            s3_client=None, ch_client=ch, bucket="bkt", region="ap-southeast-2", manifest=m, database=db
+        ),
+    )
+    active_manifest = b35_accept
+    assert coord_b35.poll_once()["status"] == "noop"
+
+    b35_new_sess = _smanifest("stream-new2-b35", "new-session-2", "2026-11-01T02:00:00Z", 501, 502)
+    active_manifest = b35_new_sess
+    r_new_b35 = coord_b35.poll_once()
+    assert r_new_b35["status"] == "committed"
+    assert r_new_b35["session_id"] == "new-session-2"
+
+
+def test_diff_finding_a_load_bytes_none_sanitized_warnings_and_pin_retry(monkeypatch):
+    import io
+    from botocore.exceptions import ClientError
+
+    loader = _import_loader()
+    ch = _StatefulFakeClickHouse()
+    db = "wiki_obs_pin_retry"
+    loader.ensure_clickhouse_schema(ch, database=db)
+
+    class _PinS3WithGet(_MemoryS3Pins):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_pins = True
+            self.pin_puts = 0
+
+        def put_object(self, Bucket: str, Key: str, Body: bytes, **kwargs):
+            if Key.endswith("stream_active_pins.json"):
+                self.pin_puts += 1
+                if self.fail_pins:
+                    raise OSError("s3-internal-token-xyz")
+            return super().put_object(Bucket=Bucket, Key=Key, Body=Body, **kwargs)
+
+        def get_object(self, Bucket: str, Key: str):
+            val = self.objects.get((Bucket, Key))
+            if val is None:
+                raise ClientError({"Error": {"Code": "NoSuchKey", "Message": "missing"}}, "GetObject")
+            return {"Body": io.BytesIO(val)}
+
+    orig_query = ch.query
+
+    def _fail_bytes(sql: str, parameters=None):
+        if "coalesce(sum(total_bytes), 0)" in sql:
+            raise RuntimeError("secret-dsn-password-999")
+        return orig_query(sql, parameters=parameters)
+
+    monkeypatch.setattr(ch, "query", _fail_bytes)
+    monkeypatch.setattr(loader, "sync_table", lambda **_kw: 7)
+    s3 = _PinS3WithGet()
+
+    manifest = {
+        "schema_version": 1,
+        "source_mode": "stream",
+        "status": "COMMITTED",
+        "publication_status": "provisional",
+        "run_id": "stream-r1",
+        "session_id": "s-retry",
+        "published_at": "2026-11-16T16:05:00Z",
+        "catalog_type": "hadoop",
+        "warehouse_root": "s3://bkt/iceberg-warehouse",
+        "tables": {
+            "hourly_traffic_summary": {"table": "lakehouse.streaming.hourly_traffic_summary", "snapshot_id": 601},
+            "pageviews_hourly_top": {"table": "lakehouse.streaming.pageviews_hourly_top", "snapshot_id": 602},
+        },
+        "event_time_range": {"start_hour": "2026-11-16T16:00:00Z", "end_hour": "2026-11-16T16:00:00Z"},
+        "cutoff_hour": "2026-11-16T16:00:00Z",
+        "coverage": {"expected_hours": 1, "complete_hours": 1, "in_progress_hours": 0, "missing_hours": 0, "zero_view_hours": 0, "coverage_scope": "full"},
+        "source_versions": {},
+    }
+
+    sp = _import_with_stubs("serving.stream_publisher", _make_serving_stubs())
+    publish_calls = 0
+
+    def _pub(m):
+        nonlocal publish_calls
+        publish_calls += 1
+        return loader.publish_stream_generation_atomically(
+            s3_client=s3, ch_client=ch, bucket="bkt", region="ap-southeast-2", manifest=m, database=db
+        )
+
+    coord = sp.StreamPublisherCoordinator(manifest_loader=lambda: manifest, publish_fn=_pub)
+
+    # Poll 1: commits tables cleanly, returns load_bytes=None (not 0), sanitizes raw secrets from warnings
+    r1 = coord.poll_once()
+    assert r1["status"] == "committed"
+    assert r1["committed"] is True
+    assert r1["load_bytes"] is None
+    assert r1["pin_sync_status"] == "failed"
+    assert r1["post_commit_ok"] is False
+    joined_warnings = " ".join(r1["post_commit_warnings"])
+    assert "secret-dsn-password-999" not in joined_warnings
+    assert "s3-internal-token-xyz" not in joined_warnings
+    assert "OSError" in joined_warnings and "RuntimeError" in joined_warnings
+
+    # Poll 2 after S3 recovery on SAME snapshots: retries pin write ONLY without creating new ClickHouse tables
+    tables_before_retry = sorted(ch.tables[db].keys())
+    s3.fail_pins = False
+    r2 = coord.poll_once()
+    assert publish_calls == 2
+    assert r2["status"] == "noop"
+    assert r2["pin_sync_status"] == "synced"
+    assert r2["post_commit_ok"] is True
+    assert sorted(ch.tables[db].keys()) == tables_before_retry
+    assert ("bkt", "iceberg-warehouse/manifests/serving/stream_active_pins.json") in s3.objects
+
+    # Poll 3: coordinator sees pin_sync_ok=True and skips calling loader completely
+    r3 = coord.poll_once()
+    assert r3["status"] == "noop"
+    assert publish_calls == 2
 
 
 def test_regression_gold_snapshot_fencing_rejects_non_null_parent_on_first_commit():

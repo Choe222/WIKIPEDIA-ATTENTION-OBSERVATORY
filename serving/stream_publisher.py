@@ -62,6 +62,8 @@ class StreamPublisherCoordinator:
         self._in_flight = False
         self._pending_manifest: dict[str, Any] | None = None
         self._last_snapshots: dict[str, int] | None = None
+        self._last_session_id: str | None = None
+        self._last_pin_sync_ok: bool = True
         self.history: deque[dict[str, Any]] = deque(maxlen=200)
 
     def submit_or_coalesce(self, manifest: dict[str, Any]) -> dict[str, Any]:
@@ -87,11 +89,18 @@ class StreamPublisherCoordinator:
                         self._in_flight = False
                         return last_res
                     snaps = _extract_stream_snapshots(current)
-                    if self._last_snapshots is not None and snaps == self._last_snapshots:
+                    sess_id = str(current.get("session_id") or "")
+                    if (
+                        self._last_snapshots is not None
+                        and self._last_session_id == sess_id
+                        and snaps == self._last_snapshots
+                        and self._last_pin_sync_ok
+                    ):
                         last_res = {
                             "status": "noop",
                             "reason": "unchanged_snapshots",
                             "run_id": current.get("run_id"),
+                            "session_id": sess_id,
                             "snapshots": snaps,
                             "load_rows": 0,
                         }
@@ -102,6 +111,8 @@ class StreamPublisherCoordinator:
                 with self._state_lock:
                     if last_res.get("status") in ("committed", "noop"):
                         self._last_snapshots = _extract_stream_snapshots(current)
+                        self._last_session_id = str(current.get("session_id") or "")
+                        self._last_pin_sync_ok = last_res.get("pin_sync_status") != "failed"
                     self.history.append(last_res)
         except BaseException:
             with self._state_lock:
