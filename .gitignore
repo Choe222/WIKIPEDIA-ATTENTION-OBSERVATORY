@@ -41,6 +41,7 @@ results/
 /.agents/
 /.codex/
 /.local/
+/demo/
 .vscode/
 .idea/
 .ruff_cache/
