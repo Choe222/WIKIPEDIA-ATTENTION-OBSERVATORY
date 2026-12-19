@@ -352,7 +352,7 @@ def test_live_t1_generation_swap_concurrent_readers_and_gc(ch_test_db, monkeypat
             s3_client=None,
             ch_client=client,
             bucket="bkt",
-            region="ap-southeast-2",
+            region="sg-sin-1",
             start_date=d1,
             end_date=d2,
             database=gen_db,
@@ -388,7 +388,7 @@ def test_live_t1_generation_swap_concurrent_readers_and_gc(ch_test_db, monkeypat
                 s3_client=None,
                 ch_client=client,
                 bucket="bkt",
-                region="ap-southeast-2",
+                region="sg-sin-1",
                 start_date=d2,
                 end_date=d2,
                 database=gen_db,
@@ -529,7 +529,7 @@ def test_live_p3_stream_generation_isolation_noop_crash_rollback_and_gc(ch_test_
 
     try:
         r1 = loader.publish_stream_generation_atomically(
-            s3_client=None, ch_client=client, bucket="bkt", region="ap-southeast-2",
+            s3_client=None, ch_client=client, bucket="bkt", region="sg-sin-1",
             manifest=_manifest("sr-1", 11, 12), database=s_db,
         )
         assert r1["status"] == "committed"
@@ -537,7 +537,7 @@ def test_live_p3_stream_generation_isolation_noop_crash_rollback_and_gc(ch_test_
 
         # 2. Unchanged snapshots -> strict noop
         r_noop = loader.publish_stream_generation_atomically(
-            s3_client=None, ch_client=client, bucket="bkt", region="ap-southeast-2",
+            s3_client=None, ch_client=client, bucket="bkt", region="sg-sin-1",
             manifest=_manifest("sr-1-dup", 11, 12), database=s_db,
         )
         assert r_noop["status"] == "noop"
@@ -547,7 +547,7 @@ def test_live_p3_stream_generation_isolation_noop_crash_rollback_and_gc(ch_test_
         current_stream_data = _make_stream_tables(2500)
         with pytest.raises(RuntimeError, match="fence lost"):
             loader.publish_stream_generation_atomically(
-                s3_client=None, ch_client=client, bucket="bkt", region="ap-southeast-2",
+                s3_client=None, ch_client=client, bucket="bkt", region="sg-sin-1",
                 manifest=_manifest("sr-fail", 21, 22), database=s_db,
                 fence_check=lambda: (_ for _ in ()).throw(RuntimeError("fence lost")),
             )
@@ -558,7 +558,7 @@ def test_live_p3_stream_generation_isolation_noop_crash_rollback_and_gc(ch_test_
         # 4. Empty correction generation commits cleanly
         current_stream_data = _make_stream_tables(0)
         r_empty = loader.publish_stream_generation_atomically(
-            s3_client=None, ch_client=client, bucket="bkt", region="ap-southeast-2",
+            s3_client=None, ch_client=client, bucket="bkt", region="sg-sin-1",
             manifest=_manifest("sr-empty", 31, 32, empty=True), database=s_db,
         )
         assert r_empty["status"] == "committed"

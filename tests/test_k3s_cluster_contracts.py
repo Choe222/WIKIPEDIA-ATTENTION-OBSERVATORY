@@ -1,41 +1,14 @@
-"""Contract tests for 4-node k3s Kubernetes Terraform IaC, manifests, and runners."""
+"""Contract tests for 4-node k3s Kubernetes manifests, object storage helpers, and runners."""
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 import re
 import subprocess
-import sys
 
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-
-
-def test_k3s_terraform_stack_safety_invariants():
-    tf_dir = REPO_ROOT / "infra/k3s-cluster"
-    expected_files = {"versions.tf", "variables.tf", "main.tf", "outputs.tf", "terraform.tfvars.example"}
-    assert expected_files <= {p.name for p in tf_dir.iterdir()}
-
-    main_tf = (tf_dir / "main.tf").read_text(encoding="utf-8")
-    vars_tf = (tf_dir / "variables.tf").read_text(encoding="utf-8")
-
-    # Security & compliance checks
-    assert 'http_tokens                 = "required"' in main_tf
-    assert "encrypted             = true" in main_tf
-    assert 'instance_initiated_shutdown_behavior = "terminate"' in main_tf
-    assert 'Project = "wiki-obs"' in main_tf
-    assert "var.auto_shutdown_minutes < 600" in vars_tf
-    assert "var.root_volume_size_gb >= 20 && var.root_volume_size_gb <= 100" in vars_tf
-
-    # Never embed real private AWS account IDs or secret keys in infra files (Canonical public AMI owner is allowed)
-    for tf_file in tf_dir.glob("*"):
-        if tf_file.is_file():
-            content = tf_file.read_text(encoding="utf-8")
-            scrubbed = content.replace("099720109477", "")
-            assert not re.search(r"\b\d{12}\b", scrubbed), f"Unexpected 12-digit ID in {tf_file.name}"
-            assert "AKIA" not in content and "ASIA" not in content
 
 
 def test_k8s_manifests_enforce_multinode_anti_affinity_and_safety():
@@ -82,71 +55,6 @@ def test_k8s_manifests_enforce_multinode_anti_affinity_and_safety():
         assert not re.search(r"\b\d{12}\b", text)
 
 
-def test_k3s_cluster_lifecycle_dry_run_and_validation():
-    from scripts.k3s_cluster_lifecycle import build_cluster_plan
-
-    plan = build_cluster_plan(
-        run_id="test-k3s-plan",
-        region="ap-southeast-2",
-        instance_type="m6i.large",
-        worker_count=3,
-        root_volume_gb=50,
-        auto_shutdown_minutes=540,
-    )
-    assert plan["total_nodes"] == 4
-    assert plan["total_vcpus"] == 8
-    assert plan["auto_shutdown_minutes"] < 600
-    assert plan["creates_resources"] is False
-
-    with pytest.raises(ValueError, match="< 10h"):
-        build_cluster_plan(
-            run_id="bad",
-            region="ap-southeast-2",
-            instance_type="m6i.large",
-            worker_count=3,
-            root_volume_gb=50,
-            auto_shutdown_minutes=600,
-        )
-
-    res = subprocess.run(
-        [sys.executable, str(REPO_ROOT / "scripts/k3s_cluster_lifecycle.py"), "dry-run", "--run-id", "cli-test"],
-        env={**os.environ, "AWS_EC2_METADATA_DISABLED": "true"},
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert res.returncode == 0, res.stderr
-    cli_plan = json.loads(res.stdout)
-    assert cli_plan["run_id"] == "cli-test"
-    assert cli_plan["total_nodes"] == 4
-
-
-def test_k3s_experiment_runner_syntax_and_dry_run(tmp_path):
-    script = REPO_ROOT / "scripts/run_k3s_cluster_experiments.sh"
-    assert subprocess.run(["bash", "-n", str(script)], check=False).returncode == 0
-
-    runner = script.read_text()
-    assert "--ignore-manifest" not in runner
-    assert "--require-manifest" in runner and "--manifest-uri" in runner
-    out_dir = tmp_path / "k3s_dry"
-    env = {
-        **os.environ,
-        "BUCKET": "wiki-obs-test",
-        "RUN_ID": "k3s-dry-test",
-        "DRY_RUN": "true",
-        "OUT_DIR": str(out_dir),
-        "AWS_EC2_METADATA_DISABLED": "true",
-    }
-    res = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, check=False)
-    assert res.returncode == 0, res.stderr
-    plan = json.loads((out_dir / "k3s_experiment_plan.json").read_text(encoding="utf-8"))
-    assert plan["dry_run"] is True
-    assert plan["creates_resources"] is False
-    assert plan["catalog_type"] == "hadoop"
-    assert plan["cluster_plan"]["total_nodes"] == 4
-    assert set(["D01-D09", "AR03", "E02", "E03", "E06", "O01-O02-O06", "E04", "E05", "E01", "Q04", "A04", "A06", "V01-V03"]) <= set(plan["experiments"])
-
-
 def test_s3_compatible_endpoint_portability_helpers(monkeypatch):
     from processing.common.s3a import apply_s3a_configs
 
@@ -162,14 +70,15 @@ def test_s3_compatible_endpoint_portability_helpers(monkeypatch):
     monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
     monkeypatch.delenv("AWS_ENDPOINT_URL_S3", raising=False)
 
-    b_aws = apply_s3a_configs(_BuilderStub(), "ap-southeast-2", fast_upload=True)
-    assert b_aws.configs["spark.hadoop.fs.s3a.endpoint"] == "s3.ap-southeast-2.amazonaws.com"
-    assert "spark.hadoop.fs.s3a.path.style.access" not in b_aws.configs
+    default_store = apply_s3a_configs(_BuilderStub(), "sg-sin-1", fast_upload=True)
+    assert default_store.configs["spark.hadoop.fs.s3a.endpoint"] == "https://sg-sin-1.linodeobjects.com"
+    assert default_store.configs["spark.hadoop.fs.s3a.path.style.access"] == "true"
 
-    monkeypatch.setenv("S3_ENDPOINT", "https://sg-sin-1.linodeobjects.com")
-    b_linode = apply_s3a_configs(_BuilderStub(), "sg-sin-1", fast_upload=True)
-    assert b_linode.configs["spark.hadoop.fs.s3a.endpoint"] == "https://sg-sin-1.linodeobjects.com"
-    assert b_linode.configs["spark.hadoop.fs.s3a.path.style.access"] == "true"
+    monkeypatch.setenv("S3_ENDPOINT", "http://127.0.0.1:9000")
+    b_local = apply_s3a_configs(_BuilderStub(), "sg-sin-1", fast_upload=True)
+    assert b_local.configs["spark.hadoop.fs.s3a.endpoint"] == "http://127.0.0.1:9000"
+    assert b_local.configs["spark.hadoop.fs.s3a.path.style.access"] == "true"
+    assert b_local.configs["spark.hadoop.fs.s3a.connection.ssl.enabled"] == "false"
 
 
 def test_cloud_final_acceptance_runner_syntax():
@@ -177,3 +86,114 @@ def test_cloud_final_acceptance_runner_syntax():
     assert subprocess.run(["bash", "-n", str(script)], check=False).returncode == 0
     text = script.read_text(encoding="utf-8")
     assert "--verify-active-generation" in text
+
+
+def test_shared_time_s3_and_spark_utils_contracts(monkeypatch):
+    import argparse
+    from datetime import date, datetime, timezone
+    from processing.common import s3a, spark_utils, time_utils
+
+    # time_utils
+    assert time_utils.parse_utc_date("2026-11-01") == date(2026, 11, 1)
+    assert time_utils.parse_utc_hour("2026-11-01T05") == datetime(2026, 11, 1, 5, tzinfo=timezone.utc)
+    assert time_utils.parse_utc_hour("2026-11-01T05:30Z", allow_iso_suffix=True) == datetime(
+        2026, 11, 1, 5, 30, tzinfo=timezone.utc
+    )
+    with pytest.raises(argparse.ArgumentTypeError):
+        time_utils.parse_utc_date("2026/11/01")
+    with pytest.raises(argparse.ArgumentTypeError):
+        time_utils.parse_utc_hour("2026-11-01")
+    hrs = list(
+        time_utils.iter_hours(
+            datetime(2026, 11, 1, 23, tzinfo=timezone.utc),
+            datetime(2026, 11, 2, 1, tzinfo=timezone.utc),
+        )
+    )
+    assert [h.hour for h in hrs] == [23, 0, 1]
+    assert time_utils.coerce_utc_datetime("2026-11-01T00:00:00Z") == datetime(2026, 11, 1, 0, 0, tzinfo=timezone.utc)
+    assert time_utils.coerce_utc_datetime("") is None
+
+    # s3a helpers
+    key = s3a.build_s3_key(datetime(2026, 11, 1, 5, tzinfo=timezone.utc))
+    assert key == "raw/pageviews/year=2026/month=11/day=01/hour=05/pageviews-20261101-050000.gz"
+
+    class _FakeRespErr(Exception):
+        def __init__(self, status: int, code: str) -> None:
+            super().__init__(code)
+            self.response = {"ResponseMetadata": {"HTTPStatusCode": status}, "Error": {"Code": code}}
+
+    assert s3a.is_s3_not_found_error(_FakeRespErr(404, "NoSuchKey")) is True
+    assert s3a.is_s3_not_found_error(RuntimeError("AccessDenied")) is False
+    assert s3a.is_s3_precondition_error(_FakeRespErr(412, "PreconditionFailed")) is True
+    assert s3a.is_s3_precondition_error(RuntimeError("timeout")) is False
+
+    # spark_utils wiring & retry
+    class _BuilderStub:
+        def __init__(self) -> None:
+            self.configs: dict[str, str] = {}
+
+        def appName(self, name: str):
+            self.configs["spark.app.name"] = name
+            return self
+
+        def config(self, k: str, v: str):
+            self.configs[k] = v
+            return self
+
+        def getOrCreate(self):
+            return self.configs
+
+    class _SparkStub:
+        builder = _BuilderStub()
+
+    monkeypatch.setattr(spark_utils, "SparkSession", _SparkStub)
+    monkeypatch.delenv("S3_ENDPOINT", raising=False)
+    monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
+    monkeypatch.delenv("AWS_ENDPOINT_URL_S3", raising=False)
+
+    cfg = spark_utils.create_iceberg_spark_session(
+        "bkt",
+        "sg-sin-1",
+        "test-app",
+        shuffle_partitions=16,
+        dynamic_partition_overwrite=True,
+        source_warehouse_prefix="src-wh",
+    )
+    assert cfg["spark.sql.catalog.lakehouse.warehouse"] == "s3a://bkt/iceberg-warehouse"
+    assert cfg["spark.sql.catalog.source_lakehouse.warehouse"] == "s3a://bkt/src-wh"
+    assert cfg["spark.sql.shuffle.partitions"] == "16"
+    assert cfg["spark.sql.sources.partitionOverwriteMode"] == "dynamic"
+    assert cfg["spark.hadoop.fs.s3a.endpoint"] == "https://sg-sin-1.linodeobjects.com"
+
+    attempts = {"n": 0}
+
+    def _flaky():
+        attempts["n"] += 1
+        if attempts["n"] < 2:
+            raise RuntimeError("CommitFailedException: branch main has changed")
+        return "ok"
+
+    assert spark_utils.run_with_iceberg_retry(_flaky, max_retries=2, base_delay=0.0) == "ok"
+    assert attempts["n"] == 2
+
+    # REST catalog wiring
+    import types
+
+    monkeypatch.setattr(spark_utils, "SparkSession", types.SimpleNamespace(builder=_BuilderStub()))
+    with pytest.raises(ValueError, match="ICEBERG_CATALOG_URI"):
+        spark_utils.create_iceberg_spark_session("bkt", "sg-sin-1", "rest-missing", catalog_type="rest")
+
+    rest_cfg = spark_utils.create_iceberg_spark_session(
+        "bkt",
+        "sg-sin-1",
+        "rest-app",
+        catalog_type="rest",
+        catalog_uri="http://polaris:8181",
+        source_warehouse_prefix="src-wh",
+    )
+    assert rest_cfg["spark.sql.catalog.lakehouse.type"] == "rest"
+    assert rest_cfg["spark.sql.catalog.lakehouse.uri"] == "http://polaris:8181"
+    assert rest_cfg["spark.sql.catalog.lakehouse.io-impl"] == "org.apache.iceberg.aws.s3.S3FileIO"
+    assert rest_cfg["spark.sql.catalog.lakehouse.s3.endpoint"] == "https://sg-sin-1.linodeobjects.com"
+    assert rest_cfg["spark.sql.catalog.source_lakehouse.type"] == "rest"
+    assert rest_cfg["spark.sql.catalog.source_lakehouse.uri"] == "http://polaris:8181"

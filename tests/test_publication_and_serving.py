@@ -950,7 +950,7 @@ def test_t1_multi_table_generation_publish_concurrent_readers_crash_and_empty(mo
         s3_client=s3,
         ch_client=ch,
         bucket="wiki-obs-test",
-        region="ap-southeast-2",
+        region="sg-sin-1",
         start_date=d1,
         end_date=d2,
         database=db,
@@ -991,7 +991,7 @@ def test_t1_multi_table_generation_publish_concurrent_readers_crash_and_empty(mo
             s3_client=s3,
             ch_client=ch,
             bucket="wiki-obs-test",
-            region="ap-southeast-2",
+            region="sg-sin-1",
             start_date=d2,
             end_date=d2,
             database=db,
@@ -1027,7 +1027,7 @@ def test_t1_multi_table_generation_publish_concurrent_readers_crash_and_empty(mo
             s3_client=s3,
             ch_client=ch,
             bucket="wiki-obs-test",
-            region="ap-southeast-2",
+            region="sg-sin-1",
             start_date=d2,
             end_date=d2,
             database=db,
@@ -1049,7 +1049,7 @@ def test_t1_multi_table_generation_publish_concurrent_readers_crash_and_empty(mo
         s3_client=s3,
         ch_client=ch,
         bucket="wiki-obs-test",
-        region="ap-southeast-2",
+        region="sg-sin-1",
         start_date=d2,
         end_date=d2,
         database=db,
@@ -1355,8 +1355,8 @@ def _valid_v2_manifest() -> dict:
         "run_id": "hourly-2026-11-16T16-20261116T180500Z",
         "fence_token": 7,
         "published_at": "2026-11-16T18:10:00Z",
-        "catalog_type": "glue",
-        "warehouse_root": "s3://wiki-obs-test/iceberg-warehouse-glue",
+        "catalog_type": "hadoop",
+        "warehouse_root": "s3://wiki-obs-test/iceberg-warehouse",
         "start_date": "2026-11-16",
         "end_date": "2026-11-16",
         "cutoff_hour": "2026-11-16T16:00:00Z",
@@ -1385,8 +1385,8 @@ def test_t3_validate_publication_manifest_rejects_invalid_fields_before_mutation
     # Valid v2 passes
     validated = manifest_mod.validate_publication_manifest(
         base,
-        expected_catalog_type="glue",
-        expected_warehouse_root="s3a://wiki-obs-test/iceberg-warehouse-glue/",
+        expected_catalog_type="hadoop",
+        expected_warehouse_root="s3a://wiki-obs-test/iceberg-warehouse/",
         req_start_date="2026-11-16",
         req_end_date="2026-11-16",
     )
@@ -1406,12 +1406,12 @@ def test_t3_validate_publication_manifest_rejects_invalid_fields_before_mutation
 
     # Wrong catalog_type
     with pytest.raises(manifest_mod.ManifestValidationError, match="catalog_type"):
-        manifest_mod.validate_publication_manifest(base, expected_catalog_type="hadoop")
+        manifest_mod.validate_publication_manifest(base, expected_catalog_type="other")
 
     # Wrong warehouse_root
     with pytest.raises(manifest_mod.ManifestValidationError, match="warehouse_root"):
         manifest_mod.validate_publication_manifest(
-            base, expected_warehouse_root="s3://other-bucket/iceberg-warehouse-glue"
+            base, expected_warehouse_root="s3://other-bucket/iceberg-warehouse"
         )
 
     # Non-covering start_date / end_date
@@ -1648,7 +1648,7 @@ def test_t7_credential_refresh_manager_and_expired_token_retry(monkeypatch):
     monkeypatch.setattr(loader.boto3, "Session", _FakeSession)
 
     mgr = loader.CredentialRefreshManager(
-        region="ap-southeast-2",
+        region="sg-sin-1",
         refresh_interval_seconds=600,
         expiry_buffer_seconds=300,
         monotonic_fn=lambda: clock["mono"],
@@ -1702,7 +1702,7 @@ def test_t7_credential_refresh_manager_and_expired_token_retry(monkeypatch):
         s3_client=None,
         ch_client=ch,
         bucket="wiki-obs-test",
-        region="ap-southeast-2",
+        region="sg-sin-1",
         iceberg_table_name="pageviews_daily",
         ch_table_short="gold_pageviews_daily",
         start_date=d,
@@ -2076,7 +2076,7 @@ def test_task_item1_verify_active_generation_ready_and_cli(monkeypatch):
         s3_client=_MemoryS3Pins(),
         ch_client=ch,
         bucket="bkt",
-        region="ap-southeast-2",
+        region="sg-sin-1",
         start_date=d,
         end_date=d,
         database=db,
@@ -2118,7 +2118,7 @@ def test_task_item3_post_commit_pin_failure_isolated_and_reconcilable(monkeypatc
         s3_client=s3,
         ch_client=ch,
         bucket="bkt",
-        region="ap-southeast-2",
+        region="sg-sin-1",
         start_date=d,
         end_date=d,
         database=db,
@@ -2177,7 +2177,7 @@ def test_task_item3_post_commit_pin_failure_isolated_and_reconcilable(monkeypatc
     coord = sp.StreamPublisherCoordinator(
         manifest_loader=lambda: stream_manifest,
         publish_fn=lambda m: loader.publish_stream_generation_atomically(
-            s3_client=s3, ch_client=ch, bucket="bkt", region="ap-southeast-2", manifest=m, database=db
+            s3_client=s3, ch_client=ch, bucket="bkt", region="sg-sin-1", manifest=m, database=db
         ),
     )
     first = coord.poll_once()
@@ -2236,7 +2236,7 @@ def test_task_item4_serialization_cutoff_monotonicity_and_tiebreaker(monkeypatch
         s3_client=None,
         ch_client=ch,
         bucket="bkt",
-        region="ap-southeast-2",
+        region="sg-sin-1",
         start_date=d,
         end_date=d,
         database=db,
@@ -2248,7 +2248,7 @@ def test_task_item4_serialization_cutoff_monotonicity_and_tiebreaker(monkeypatch
             s3_client=None,
             ch_client=ch,
             bucket="bkt",
-            region="ap-southeast-2",
+            region="sg-sin-1",
             start_date=d,
             end_date=d,
             database=db,
@@ -2261,7 +2261,7 @@ def test_task_item4_serialization_cutoff_monotonicity_and_tiebreaker(monkeypatch
         s3_client=None,
         ch_client=ch,
         bucket="bkt",
-        region="ap-southeast-2",
+        region="sg-sin-1",
         start_date=d,
         end_date=d,
         database=db,
@@ -2308,7 +2308,7 @@ def test_task_item4_serialization_cutoff_monotonicity_and_tiebreaker(monkeypatch
                     s3_client=None,
                     ch_client=ch,
                     bucket="bkt",
-                    region="ap-southeast-2",
+                    region="sg-sin-1",
                     start_date=d,
                     end_date=d,
                     database=db,
@@ -2428,7 +2428,7 @@ def test_diff_finding_b_new_session_b15_and_b35_after_b35_active(monkeypatch):
     coord = sp.StreamPublisherCoordinator(
         manifest_loader=lambda: active_manifest,
         publish_fn=lambda m: loader.publish_stream_generation_atomically(
-            s3_client=None, ch_client=ch, bucket="bkt", region="ap-southeast-2", manifest=m, database=db
+            s3_client=None, ch_client=ch, bucket="bkt", region="sg-sin-1", manifest=m, database=db
         ),
     )
 
@@ -2442,7 +2442,7 @@ def test_diff_finding_b_new_session_b15_and_b35_after_b35_active(monkeypatch):
     b15_same_sess = _smanifest("stream-accept-b15", "accept", "2026-11-01T01:00:00Z", 401, 402)
     with pytest.raises(loader.StalePublicationError, match="backwards cutoff_hour"):
         loader.publish_stream_generation_atomically(
-            s3_client=None, ch_client=ch, bucket="bkt", region="ap-southeast-2", manifest=b15_same_sess, database=db
+            s3_client=None, ch_client=ch, bucket="bkt", region="sg-sin-1", manifest=b15_same_sess, database=db
         )
 
     # 3. New session starting at b15 (01:00Z) commits cleanly even though accept b35 (02:00Z) was active
@@ -2454,13 +2454,13 @@ def test_diff_finding_b_new_session_b15_and_b35_after_b35_active(monkeypatch):
 
     # 4. Re-activate accept b35, then a new session starting at b35 (identical snapshots 501/502) commits instead of noop
     r_accept_again = loader.publish_stream_generation_atomically(
-        s3_client=None, ch_client=ch, bucket="bkt", region="ap-southeast-2", manifest=b35_accept, database=db
+        s3_client=None, ch_client=ch, bucket="bkt", region="sg-sin-1", manifest=b35_accept, database=db
     )
     assert r_accept_again["status"] == "committed"
     coord_b35 = sp.StreamPublisherCoordinator(
         manifest_loader=lambda: active_manifest,
         publish_fn=lambda m: loader.publish_stream_generation_atomically(
-            s3_client=None, ch_client=ch, bucket="bkt", region="ap-southeast-2", manifest=m, database=db
+            s3_client=None, ch_client=ch, bucket="bkt", region="sg-sin-1", manifest=m, database=db
         ),
     )
     active_manifest = b35_accept
@@ -2618,7 +2618,7 @@ def test_diff_finding_a_load_bytes_none_sanitized_warnings_and_pin_retry(monkeyp
         nonlocal publish_calls
         publish_calls += 1
         return loader.publish_stream_generation_atomically(
-            s3_client=s3, ch_client=ch, bucket="bkt", region="ap-southeast-2", manifest=m, database=db
+            s3_client=s3, ch_client=ch, bucket="bkt", region="sg-sin-1", manifest=m, database=db
         )
 
     coord = sp.StreamPublisherCoordinator(manifest_loader=lambda: manifest, publish_fn=_pub)
@@ -2653,7 +2653,7 @@ def test_diff_finding_a_load_bytes_none_sanitized_warnings_and_pin_retry(monkeyp
 
 
 def test_diff_finding_c_runbook_and_docs_cover_recovery_procedures():
-    runbook = (REPO_ROOT / "infra/runbooks/serving_durability_and_recovery.md").read_text(encoding="utf-8")
+    runbook = (REPO_ROOT / "docs/setup-and-operations.md").read_text(encoding="utf-8")
     assert "--verify-active-generation" in runbook
     assert "--reconcile-pins --stream-pins" in runbook
     assert "Procedure E: Kafka Broker Pod Replacement vs Lost Kafka Input" in runbook
@@ -2721,7 +2721,7 @@ def test_codex_item_a_sanitized_logs_and_stream_pin_remediation(monkeypatch, cap
         s3_client=s3,
         ch_client=ch,
         bucket="bkt",
-        region="ap-southeast-2",
+        region="sg-sin-1",
         start_date=d,
         end_date=d,
         database=db,
@@ -2771,7 +2771,7 @@ def test_codex_item_a_sanitized_logs_and_stream_pin_remediation(monkeypatch, cap
         s3_client=s3,
         ch_client=ch,
         bucket="bkt",
-        region="ap-southeast-2",
+        region="sg-sin-1",
         manifest=s_manifest,
         database=db,
     )
@@ -2794,7 +2794,7 @@ def test_codex_item_a_sanitized_logs_and_stream_pin_remediation(monkeypatch, cap
         s3_client=s3,
         ch_client=ch,
         bucket="bkt",
-        region="ap-southeast-2",
+        region="sg-sin-1",
         manifest=s_manifest,
         database=db,
     )
@@ -2885,7 +2885,7 @@ def test_codex_item_b_reversed_cutoff_readers_gc_pins_and_preservations(monkeypa
         s3_client=s3_b,
         ch_client=ch_batch,
         bucket="bkt",
-        region="ap-southeast-2",
+        region="sg-sin-1",
         start_date=d,
         end_date=d,
         database=db_b,
@@ -2993,7 +2993,7 @@ def test_codex_item_b_reversed_cutoff_readers_gc_pins_and_preservations(monkeypa
         }
 
     rb_s = loader.publish_stream_generation_atomically(
-        s3_client=s3_s, ch_client=ch_s, bucket="bkt", region="ap-southeast-2",
+        s3_client=s3_s, ch_client=ch_s, bucket="bkt", region="sg-sin-1",
         manifest=_smanifest("sr-orig-rb", "orig", "2026-11-01T01:00:00Z", 401, 402),
         database=db_s, retain_generations=1, gc_grace_seconds=0, allow_rollback=True,
     )
@@ -3002,7 +3002,7 @@ def test_codex_item_b_reversed_cutoff_readers_gc_pins_and_preservations(monkeypa
 
     # New session starting at 00:00Z supersedes old session "orig" in reader, GC & pins
     fresh_s = loader.publish_stream_generation_atomically(
-        s3_client=s3_s, ch_client=ch_s, bucket="bkt", region="ap-southeast-2",
+        s3_client=s3_s, ch_client=ch_s, bucket="bkt", region="sg-sin-1",
         manifest=_smanifest("sr-fresh", "fresh-sess", "2026-11-01T00:00:00Z", 301, 302),
         database=db_s, retain_generations=1, gc_grace_seconds=0,
     )
@@ -3016,7 +3016,7 @@ def test_codex_item_b_reversed_cutoff_readers_gc_pins_and_preservations(monkeypa
     migrations.rollback_stream_serving_mode(ch_s, database=db_s, reason="test_disable")
     assert migrations.resolve_active_stream_generation(ch_s, database=db_s) is None
     after_disable_s = loader.publish_stream_generation_atomically(
-        s3_client=s3_s, ch_client=ch_s, bucket="bkt", region="ap-southeast-2",
+        s3_client=s3_s, ch_client=ch_s, bucket="bkt", region="sg-sin-1",
         manifest=_smanifest("sr-after-disable", "post-disable", "2026-11-01T01:00:00Z", 305, 306),
         database=db_s, retain_generations=1, gc_grace_seconds=0,
     )
@@ -3100,10 +3100,114 @@ def test_iceberg_s3_properties_custom_endpoint(monkeypatch):
     monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
     monkeypatch.delenv("AWS_ENDPOINT_URL_S3", raising=False)
 
-    props_aws, _, _ = loader.get_iceberg_s3_properties_with_expiry("ap-southeast-2")
-    assert "s3.endpoint" not in props_aws
+    props_linode_default, _, _ = loader.get_iceberg_s3_properties_with_expiry("sg-sin-1")
+    assert props_linode_default["s3.endpoint"] == "https://sg-sin-1.linodeobjects.com"
+    assert props_linode_default["s3.path-style-access"] == "true"
 
-    monkeypatch.setenv("S3_ENDPOINT", "https://sg-sin-1.linodeobjects.com")
-    props_linode, _, _ = loader.get_iceberg_s3_properties_with_expiry("sg-sin-1")
-    assert props_linode["s3.endpoint"] == "https://sg-sin-1.linodeobjects.com"
-    assert props_linode["s3.path-style-access"] == "true"
+    monkeypatch.setenv("S3_ENDPOINT", "http://127.0.0.1:9000")
+    props_local, _, _ = loader.get_iceberg_s3_properties_with_expiry("sg-sin-1")
+    assert props_local["s3.endpoint"] == "http://127.0.0.1:9000"
+    assert props_local["s3.path-style-access"] == "true"
+
+
+def test_iceberg_rest_catalog_loading_and_background_lock_renewal(monkeypatch):
+    import io
+    import json
+    import sys
+    import time
+    import types
+    from botocore.exceptions import ClientError
+
+    loader = _import_loader()
+
+    # 1. REST catalog loading path + missing URI validation
+    monkeypatch.delenv("ICEBERG_CATALOG_URI", raising=False)
+    with pytest.raises(ValueError, match="ICEBERG_CATALOG_URI"):
+        loader.load_iceberg_static_table(
+            None,
+            "bkt",
+            "sg-sin-1",
+            "gold",
+            "pageviews_daily",
+            catalog_type="rest",
+            s3_properties={"s3.endpoint": "https://sg-sin-1.linodeobjects.com"},
+        )
+
+    captured_cat: list[tuple[str, dict, str]] = []
+
+    class _FakeCatalog:
+        def __init__(self, name: str, kw: dict) -> None:
+            self.name = name
+            self.kw = kw
+
+        def load_table(self, ident: str):
+            captured_cat.append((self.name, self.kw, ident))
+            return f"loaded:{ident}"
+
+    fake_cat_mod = types.ModuleType("pyiceberg.catalog")
+    fake_cat_mod.load_catalog = lambda name, **kw: _FakeCatalog(name, kw)
+    monkeypatch.setitem(sys.modules, "pyiceberg.catalog", fake_cat_mod)
+
+    tbl = loader.load_iceberg_static_table(
+        None,
+        "bkt",
+        "sg-sin-1",
+        "gold",
+        "pageviews_daily",
+        catalog_type="rest",
+        warehouse_prefix="iceberg-warehouse",
+        catalog_uri="http://polaris:8181",
+        s3_properties={"s3.endpoint": "https://sg-sin-1.linodeobjects.com"},
+    )
+    assert tbl == "loaded:gold.pageviews_daily"
+    assert captured_cat[0][1]["type"] == "rest"
+    assert captured_cat[0][1]["uri"] == "http://polaris:8181"
+    assert captured_cat[0][1]["warehouse"] == "s3://bkt/iceberg-warehouse"
+
+    # 2. Background publisher lock renewal extends expires_at and updates ETag cleanly
+    class _LockS3:
+        def __init__(self) -> None:
+            self.objects: dict[tuple[str, str], tuple[bytes, str]] = {}
+            self.seq = 0
+            self.puts = 0
+
+        def get_object(self, Bucket: str, Key: str):
+            item = self.objects.get((Bucket, Key))
+            if item is None:
+                raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+            return {"Body": io.BytesIO(item[0]), "ETag": item[1]}
+
+        def put_object(self, Bucket: str, Key: str, Body: bytes, IfNoneMatch=None, IfMatch=None, **_kw):
+            cur = self.objects.get((Bucket, Key))
+            if IfNoneMatch == "*" and cur is not None:
+                raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
+            if IfMatch is not None and (cur is None or cur[1] != IfMatch):
+                raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
+            self.seq += 1
+            self.puts += 1
+            etag = f'"etag-{self.seq}"'
+            self.objects[(Bucket, Key)] = (Body, etag)
+            return {"ETag": etag}
+
+    s3 = _LockS3()
+    loader._PUBLISHER_LOCKS.clear()
+    with loader.acquire_publisher_lock(
+        s3_client=s3,
+        bucket="bkt",
+        warehouse_prefix="wh",
+        database="db_renew",
+        mode="batch",
+        owner_id="w-renew",
+        lock_ttl_seconds=60,
+        renew_interval_seconds=0.02,
+    ):
+        deadline = time.monotonic() + 1.0
+        while s3.puts < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert s3.puts >= 2
+        held_doc = json.loads(s3.objects[("bkt", "wh/locks/serving_pub_batch_db_renew.lock.json")][0].decode())
+        assert held_doc["owner_id"] == "w-renew"
+        assert held_doc["status"] == "HELD"
+
+    rel_doc = json.loads(s3.objects[("bkt", "wh/locks/serving_pub_batch_db_renew.lock.json")][0].decode())
+    assert rel_doc["status"] == "RELEASED"

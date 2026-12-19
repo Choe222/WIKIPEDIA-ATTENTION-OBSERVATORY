@@ -339,11 +339,15 @@ def test_stream_publisher_history_bounded_and_unbounded_loop():
 
 
 def test_ingest_s3_endpoint_resolution(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("S3_ENDPOINT", raising=False)
+    monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
+    monkeypatch.delenv("AWS_ENDPOINT_URL_S3", raising=False)
+    assert ingest_pageviews._resolve_s3_endpoint("sg-sin-1") == "https://sg-sin-1.linodeobjects.com"
     monkeypatch.setenv("S3_ENDPOINT", "https://sg-sin-1.linodeobjects.com")
-    assert ingest_pageviews._resolve_s3_endpoint() == "https://sg-sin-1.linodeobjects.com"
+    assert ingest_pageviews._resolve_s3_endpoint("sg-sin-1") == "https://sg-sin-1.linodeobjects.com"
     monkeypatch.delenv("S3_ENDPOINT")
     monkeypatch.setenv("AWS_ENDPOINT_URL", "http://127.0.0.1:9000")
-    assert ingest_pageviews._resolve_s3_endpoint() == "http://127.0.0.1:9000"
+    assert ingest_pageviews._resolve_s3_endpoint("sg-sin-1") == "http://127.0.0.1:9000"
 
 
 @pytest.mark.parametrize("budget, expected", [("6", 0), ("5.99", 1), ("150", 0)])

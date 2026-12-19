@@ -557,3 +557,72 @@ def test_t2_checkpoint_version_guard_aborts_with_exit_2_on_legacy_or_mismatch(tm
     )
     rc = sp.main(["--bucket", "bkt", "--checkpoint-name", "legacy"])
     assert rc == 2
+
+
+def test_e05_worker_durable_rdd_checkpoint_materialization_and_dir_setup(monkeypatch):
+    sp = _import_stream_pageviews()
+    calls: list[tuple[str, bool]] = []
+
+    class _FakeBatchDF:
+        def checkpoint(self, eager: bool = True):
+            calls.append(("checkpoint", eager))
+            return "durable"
+
+        def localCheckpoint(self, eager: bool = True):
+            calls.append(("localCheckpoint", eager))
+            return "local"
+
+    class _ScWithDir:
+        def getCheckpointDir(self):
+            return "s3a://bkt/checkpoints/stream_pageviews/run1/rdd_checkpoints"
+
+    class _ScWithoutDir:
+        def getCheckpointDir(self):
+            return ""
+
+    assert sp._materialize_microbatch(_FakeBatchDF(), types.SimpleNamespace(sparkContext=_ScWithDir())) == "durable"
+    assert sp._materialize_microbatch(_FakeBatchDF(), types.SimpleNamespace(sparkContext=_ScWithoutDir())) == "local"
+    assert calls == [("checkpoint", True), ("localCheckpoint", True)]
+
+    # Verify run_stream configures durable RDD checkpoint directory on sparkContext
+    ckpt_dirs: list[str] = []
+
+    class _FakeSparkForStream(_FakeStreamSpark):
+        def __init__(self):
+            super().__init__()
+            self.stopped = False
+            self.sparkContext = types.SimpleNamespace(setCheckpointDir=lambda d: ckpt_dirs.append(d))
+            self.streams = types.SimpleNamespace(addListener=lambda _l: None)
+            self.readStream = types.SimpleNamespace(
+                format=lambda _fmt: self._chain(),
+            )
+
+        def _chain(self):
+            chain = types.SimpleNamespace()
+            chain.option = lambda *a, **kw: chain
+            chain.load = lambda: (_ for _ in ()).throw(RuntimeError("stop-before-query"))
+            return chain
+
+        def stop(self):
+            self.stopped = True
+
+    fake_spark = _FakeSparkForStream()
+    monkeypatch.setattr(sp, "validate_or_init_checkpoint_version", lambda *a, **kw: {"action": "init"})
+    monkeypatch.setattr(sp, "ensure_streaming_table", lambda *a, **kw: None)
+    monkeypatch.setattr(sp, "reconcile_pending_from_journal", lambda *a, **kw: [])
+    monkeypatch.setattr(sp, "MetricsListener", lambda: object())
+    monkeypatch.setattr(
+        sp,
+        "T",
+        types.SimpleNamespace(
+            StructType=lambda fields: fields,
+            StructField=lambda *a, **kw: a,
+            StringType=lambda: "str",
+            LongType=lambda: "long",
+        ),
+    )
+
+    args = sp.parse_args(["--bucket", "bkt", "--checkpoint-name", "c1"])
+    with pytest.raises(RuntimeError, match="stop-before-query"):
+        sp.run_stream(fake_spark, args, "s3a://bkt/checkpoints/stream_pageviews/c1", "s1", "s3a://bkt/wh/manifests/stream/s1")
+    assert ckpt_dirs == ["s3a://bkt/checkpoints/stream_pageviews/c1/rdd_checkpoints"]

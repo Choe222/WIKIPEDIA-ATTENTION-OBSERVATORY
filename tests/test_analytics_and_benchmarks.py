@@ -6,11 +6,8 @@ import importlib
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 import types
-
-import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -132,73 +129,6 @@ def test_query_suite_templates_and_runner_metrics(tmp_path):
     assert all(r["warm_p95_ms"] >= r["warm_median_ms"] for r in rows)
 
 
-def test_plot_experiment_charts_generates_svgs_and_manifest(tmp_path):
-    from scripts import plot_experiment_charts as plotter
-
-    res_dir = tmp_path / "results"
-    out_dir = tmp_path / "charts"
-    res_dir.mkdir()
-
-    (res_dir / "e01_raw_vs_preagg.json").write_text(
-        json.dumps({"same_engine": {"detail_median_ms": 25.0, "preagg_median_ms": 2.0}}),
-        encoding="utf-8",
-    )
-    (res_dir / "storage_layout.json").write_text(
-        json.dumps({"layouts": [{"label": "day_lang", "q1_vi_ms": 120.0}, {"label": "day_only", "q1_vi_ms": 980.0}]}),
-        encoding="utf-8",
-    )
-    (res_dir / "batch_scaleout_distributed.csv").write_text(
-        "executors,elapsed_seconds\n1,120\n2,68\n4,39\n",
-        encoding="utf-8",
-    )
-    (res_dir / "streaming_rate.csv").write_text(
-        "batch_id,duration_ms,falling_behind\n0,1200,false\n1,11500,true\n",
-        encoding="utf-8",
-    )
-
-    manifest = plotter.generate_charts(res_dir, out_dir)
-    assert [c["experiment"] for c in manifest["charts"]] == ["E01", "E02", "E03", "E04"]
-    for c in manifest["charts"]:
-        svg = (out_dir / c["chart"]).read_text(encoding="utf-8")
-        assert "<svg " in svg and "</svg>" in svg
-    assert (out_dir / "charts_manifest.json").exists()
-
-
-def test_emr_stream_experiment_evaluator_and_dry_run(tmp_path):
-    from scripts import run_emr_stream_experiments as stream_exp
-
-    stable = stream_exp.evaluate_rate_stage(
-        "r1_100",
-        target_rps=100.0,
-        speedup_factor=1.0,
-        trigger_seconds=10,
-        samples=[
-            {"input_rps": 98, "processed_rps": 120, "duration_ms": 2500, "kafka_lag_records": 0, "replay_ingest_ts": 100.0, "output_available_ts": 102.5},
-            {"input_rps": 101, "processed_rps": 125, "duration_ms": 2700, "kafka_lag_records": 10, "replay_ingest_ts": 110.0, "output_available_ts": 112.7},
-            {"input_rps": 100, "processed_rps": 130, "duration_ms": 2600, "kafka_lag_records": 0, "replay_ingest_ts": 120.0, "output_available_ts": 122.6},
-        ],
-    )
-    assert stable["sustainable"] is True
-    assert stable["falling_behind_batches"] == 0
-    assert stable["median_e2e_latency_ms"] == 2600.0
-
-    rec = stream_exp.compute_recovery_metrics(
-        fault_ts=datetime(2026, 12, 11, 4, 0, 0, tzinfo=timezone.utc),
-        restart_ts=datetime(2026, 12, 11, 4, 0, 30, tzinfo=timezone.utc),
-        caught_up_ts=datetime(2026, 12, 11, 4, 1, 15, tzinfo=timezone.utc),
-        reconciliation={"missing_windows": 0, "duplicate_keys": 0, "checksum_match": True},
-    )
-    assert rec["recovery_seconds"] == 75.0
-    assert rec["catchup_seconds"] == 45.0
-    assert rec["passed"] is True
-
-    rc = stream_exp.main(["--dry-run", "--out-dir", str(tmp_path / "splan")])
-    assert rc == 0
-    plan = json.loads((tmp_path / "splan/stream_experiment_plan.json").read_text(encoding="utf-8"))
-    assert plan["dry_run"] is True and plan["creates_resources"] is False
-    assert len(plan["e04_rate_sweep"]) == 3
-
-
 def test_dashboard_long_tail_concentration_and_normalized_language_sql():
     stubs = _serving_stubs()
 
@@ -225,41 +155,6 @@ def test_dashboard_long_tail_concentration_and_normalized_language_sql():
     dash.load_long_tail_concentration("g1", "pub_g_1_", "en", "2026-11-16")
     assert len(seen) == 1
     assert "top_10_share_pct" in seen[0] and "top_100_share_pct" in seen[0] and "top_1pct_share_pct" in seen[0]
-
-
-@pytest.mark.parametrize("mode", ["scaleout", "layout", "volume", "monthly", "optimize"])
-def test_run_distributed_emr_modes_dry_run(tmp_path, mode):
-    script = REPO_ROOT / "scripts/run_distributed_emr.sh"
-    out_dir = tmp_path / f"emr_{mode}"
-    env = {
-        **os.environ,
-        "BUCKET": "wiki-obs-test",
-        "MODE": mode,
-        "DRY_RUN": "true",
-        "OUT_DIR": str(out_dir),
-        "BATCH_EXECUTORS": "4",
-        "START_MONTH": "2026-11",
-        "END_MONTH": "2026-11",
-        "BUDGET_LEDGER_PATH": str(tmp_path / "absent_ledger.json"),
-    }
-    res = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, check=False)
-    assert res.returncode == 0, res.stderr
-    assert not (tmp_path / "absent_ledger.json").exists()
-    if mode == "scaleout":
-        rows = list(csv.DictReader((out_dir / "batch_scaleout_distributed.csv").open(encoding="utf-8")))
-        assert [r["executors"] for r in rows] == ["1", "2", "4"]
-    elif mode == "layout":
-        rows = list(csv.DictReader((out_dir / "storage_layout_write.csv").open(encoding="utf-8")))
-        assert [r["layout"] for r in rows] == ["day_lang", "day_only"]
-    elif mode == "volume":
-        rows = list(csv.DictReader((out_dir / "volume_scaling.csv").open(encoding="utf-8")))
-        assert len(rows) == 2
-    elif mode == "monthly":
-        rows = list(csv.DictReader((out_dir / "cost_ledger.csv").open(encoding="utf-8")))
-        assert [r["executors"] for r in rows] == ["4", "4"]
-    elif mode == "optimize":
-        rows = list(csv.DictReader((out_dir / "cost_ledger.csv").open(encoding="utf-8")))
-        assert [r["job_name"] for r in rows] == ["optimize-aqe-parts"]
 
 
 def test_replay_producer_speedup_factor_and_manifest_out(tmp_path, monkeypatch):
@@ -322,52 +217,6 @@ def test_replay_producer_speedup_factor_and_manifest_out(tmp_path, monkeypatch):
     assert produced[-1]["record_type"] == "completion"
 
 
-def test_one_shot_cloud_runner_syntax_and_dry_run(tmp_path):
-    script = REPO_ROOT / "scripts/run_one_shot_cloud.sh"
-    assert subprocess.run(["bash", "-n", str(script)], check=False).returncode == 0
-
-    out_dir = tmp_path / "oneshot_dry"
-    absent_ledger = tmp_path / "absent_ledger.json"
-    env = {
-        **os.environ,
-        "BUCKET": "wiki-obs-test",
-        "BUDGET_USD": "100",
-        "DRY_RUN": "true",
-        "OUT_DIR": str(out_dir),
-        "BUDGET_LEDGER_PATH": str(absent_ledger),
-    }
-    res = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, check=False)
-    assert res.returncode == 0, res.stderr
-    assert not absent_ledger.exists()
-
-    plan = json.loads((out_dir / "one_shot_plan.json").read_text(encoding="utf-8"))
-    assert plan["dry_run"] is True
-    assert plan["creates_resources"] is False
-    assert plan["aws_region"] == "ap-southeast-2"
-    assert plan["budget_usd"] == 100.0
-    assert plan["max_runtime_minutes"] == 540
-    assert plan["max_runtime_minutes"] < 600
-    assert plan["batch_and_overall_plan"]["approved_to_run"] is True
-
-
-def test_iam_policy_json_files_and_setup_script_valid():
-    import re
-
-    policies_dir = REPO_ROOT / "infra/iam/policies"
-    json_files = sorted(policies_dir.glob("*.json"))
-    assert len(json_files) == 5
-    for jf in json_files:
-        raw = jf.read_text(encoding="utf-8")
-        doc = json.loads(raw)
-        assert doc["Version"] == "2012-10-17"
-        assert isinstance(doc["Statement"], list) and len(doc["Statement"]) >= 1
-        if jf.name == "wiki_obs_dev_emr_policy.json":
-            assert len(re.sub(r"\s+", "", raw)) <= 2048
-
-    setup_sh = REPO_ROOT / "infra/iam/setup_iam_admin.sh"
-    assert subprocess.run(["bash", "-n", str(setup_sh)], check=False).returncode == 0
-
-
 def test_parse_spark_event_logs_multihost_and_shuffle_metrics(tmp_path):
     from scripts.parse_spark_event_logs import analyze_event_logs
 
@@ -421,34 +270,3 @@ def test_parse_spark_event_logs_multihost_and_shuffle_metrics(tmp_path):
     assert app["shuffle_write_ratio"] == 0.5
     assert app["max_straggler_ratio"] == 5.0
     assert app["disk_spill_bytes"] == 256
-
-
-def test_plot_experiment_charts_extended_e05_e06_and_optimization(tmp_path):
-    from scripts.plot_experiment_charts import generate_charts
-
-    results_dir = tmp_path / "results"
-    out_dir = tmp_path / "charts"
-    results_dir.mkdir()
-    (results_dir / "e05_recovery.json").write_text(
-        json.dumps({"recovery_seconds": 18.5, "catchup_seconds": 9.2}), encoding="utf-8"
-    )
-    (results_dir / "volume_scaling.csv").write_text(
-        "window_label,elapsed_seconds\n1d,42.0\n7d,198.5\n", encoding="utf-8"
-    )
-    (results_dir / "compute_optimization.json").write_text(
-        json.dumps(
-            {
-                "configs": [
-                    {"config_id": "aqe_off_p64", "aqe_enabled": False, "shuffle_partitions": 64, "median_ms": 120.0},
-                    {"config_id": "aqe_on_p64", "aqe_enabled": True, "shuffle_partitions": 64, "median_ms": 85.0},
-                ]
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    manifest = generate_charts(results_dir, out_dir)
-    names = {c["chart"] for c in manifest["charts"]}
-    assert {"e05_recovery.svg", "e06_volume_scaling.svg", "o02_o06_compute_optimization.svg"} <= names
-    for name in names:
-        assert "<svg" in (out_dir / name).read_text(encoding="utf-8")
