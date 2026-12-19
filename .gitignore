@@ -9,17 +9,6 @@ __pycache__/
 .env.*
 *.pem
 *.key
-*.tfvars
-!*.tfvars.example
-backend.hcl
-
-# Terraform runtime & state (giữ .terraform.lock.hcl trong Git)
-**/.terraform/
-*.tfstate
-*.tfstate.*
-crash.log
-override.tf
-override.tf.json
 
 # Dữ liệu cục bộ và artifact tạm
 data/
@@ -27,6 +16,7 @@ results/
 *.gz
 *.parquet
 *.csv
+!docs/verification.csv
 !docs/cloud-final/batch_scaleout_fixed_shuffle.csv
 !docs/cloud-final/compute_optimization.csv
 !docs/cloud-final/e04_progress.csv
@@ -60,13 +50,14 @@ node_modules/
 /BDSP_PROJECT5_AUDIT.md
 /CODE_FILE_ROLES.md
 /task.md
+/goal.md
 /agent_prompt.md
 /agent_completion_plan.md
 /diff.md
+/update.md
 /BDSP_6_Project_Topics_2026.pdf
 /PRESENTATION_SOURCE.zip
 /BDSP_before_cleanup.zip
-/docs/charts/charts_manifest.json
 
 # Local credentials, account reports and cluster state
 !.env.example
@@ -79,27 +70,14 @@ credentials.json
 cost_ledger.json
 budget_ledger.json
 wiki_obs_linode_cluster.json
-*.tfplan
-*.tfvars.json.lock
-*.tfvars.json
 
-# Build intermediates. Keep the report, presentation and experiment evidence.
+# Build and local log intermediates
 *.aux
-*.vrb
-*.xdv
-*.bcf
-*.run.xml
-/reports/**/*.out
-/reports/*.out
-*.nav
-*.snm
-*.toc
-*.synctex.gz
-*.fls
-*.fdb_latexmk
 *.log
 !docs/cloud-final/container_tests.log
 !docs/acceptance/progress.log
-/reports/presentation/
-/reports/main.tex
-/reports/technical-report.tex
+
+# In reports/, publish only the two main PDFs and keep local speaker notes/drafts ignored.
+/reports/*
+!/reports/slide.pdf
+!/reports/report.pdf
