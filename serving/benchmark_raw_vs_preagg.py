@@ -27,6 +27,7 @@ try:
         normalize_raw_pageview_line,
     )
     from processing.common.s3a import resolve_s3_endpoint
+    from processing.common.time_utils import parse_utc_date
 except ImportError:
     from pathlib import Path
 
@@ -36,6 +37,7 @@ except ImportError:
         normalize_raw_pageview_line,
     )
     from processing.common.s3a import resolve_s3_endpoint
+    from processing.common.time_utils import parse_utc_date
 
 logging.basicConfig(
     level=logging.INFO,
@@ -43,15 +45,6 @@ logging.basicConfig(
     stream=sys.stdout,
 )
 logger = logging.getLogger(__name__)
-
-
-def parse_utc_date(value: str) -> date:
-    try:
-        return datetime.strptime(value, "%Y-%m-%d").date()
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(
-            f"Invalid date format '{value}'. Expected YYYY-MM-DD."
-        ) from exc
 
 
 def list_raw_keys_for_date(s3_client, bucket: str, target_date: date) -> list[str]:
@@ -245,7 +238,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="Benchmark Raw S3 gzip queries vs ClickHouse preaggregated tables with equivalence checks."
     )
     parser.add_argument("--bucket", default="", help="S3 lakehouse bucket name (required unless --mode same_engine)")
-    parser.add_argument("--region", default="ap-southeast-2", help="AWS region")
+    parser.add_argument("--region", default="sg-sin-1", help="Object storage region")
     parser.add_argument("--ch-host", default=os.getenv("CH_HOST", "clickhouse"), help="ClickHouse hostname")
     parser.add_argument("--ch-port", type=int, default=int(os.getenv("CH_PORT", "8123")), help="ClickHouse HTTP port")
     parser.add_argument("--ch-user", default=os.getenv("CH_USER", "wiki_obs"), help="ClickHouse username")
@@ -364,7 +357,7 @@ def main(argv: list[str] | None = None) -> int:
     }
 
     if args.mode in ("all", "raw_vs_preagg"):
-        s3_client = boto3.client("s3", region_name=args.region, endpoint_url=resolve_s3_endpoint())
+        s3_client = boto3.client("s3", region_name=args.region, endpoint_url=resolve_s3_endpoint(args.region))
         try:
             keys = list_raw_keys_for_date(s3_client, args.bucket, args.target_date)
         except ValueError as exc:

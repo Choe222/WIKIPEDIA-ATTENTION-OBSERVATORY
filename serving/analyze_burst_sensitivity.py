@@ -294,7 +294,9 @@ def load_hourly_series_from_s3_raw(
                 seed_titles.add(str(item["page_title"]))
 
     allowed_domains = (language, f"{language}.m")
-    s3 = boto3.Session(region_name=region).client("s3")
+    from processing.common.s3a import resolve_s3_endpoint
+
+    s3 = boto3.Session(region_name=region).client("s3", endpoint_url=resolve_s3_endpoint(region))
 
     tmp_ctx = tempfile.TemporaryDirectory(prefix="wiki_sens_") if not cache_dir else None
     work_path = Path(cache_dir) if cache_dir else Path(tmp_ctx.name)  # type: ignore[union-attr]
@@ -358,7 +360,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--fixture-demo", action="store_true", help="Run on deterministic synthetic series without ClickHouse")
     parser.add_argument("--source-s3-raw", action="store_true", help="Build full causal series directly from S3 raw hourly dumps")
     parser.add_argument("--bucket", default="", help="S3 lakehouse bucket when --source-s3-raw is set")
-    parser.add_argument("--region", default="ap-southeast-2", help="AWS region")
+    parser.add_argument("--region", default="sg-sin-1", help="Object storage region")
     parser.add_argument("--start-hour", default="2026-11-01T00", help="Start UTC hour YYYY-MM-DDTHH for --source-s3-raw")
     parser.add_argument("--end-hour", default="2026-11-04T23", help="End UTC hour YYYY-MM-DDTHH for --source-s3-raw")
     parser.add_argument("--workers", type=int, default=8, help="Parallel worker processes/threads for S3 raw scanning")
