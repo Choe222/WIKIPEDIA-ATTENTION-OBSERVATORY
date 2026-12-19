@@ -3,13 +3,12 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 from pathlib import Path
-import random
 import re
 import sys
-import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, TypeVar
+from typing import Any
 import uuid
 
 from pyspark import StorageLevel
@@ -21,7 +20,13 @@ from processing.common.normalization import (
     EXCLUDED_NAMESPACE_REGEX,
     INVALID_PERCENT_ESCAPE_REGEX,
 )
-from processing.common.s3a import apply_s3a_configs
+from processing.common.s3a import build_s3_key
+from processing.common.spark_utils import (
+    create_iceberg_spark_session,
+    run_with_iceberg_retry,
+    write_text_hadoop_fs,
+)
+from processing.common.time_utils import iter_hours, parse_utc_hour
 
 logging.basicConfig(
     level=logging.INFO,
@@ -29,17 +34,6 @@ logging.basicConfig(
     stream=sys.stdout,
 )
 logger = logging.getLogger(__name__)
-
-
-def parse_utc_hour(value: str) -> datetime:
-    """Parse YYYY-MM-DDTHH into a timezone-aware UTC datetime."""
-    try:
-        dt = datetime.strptime(value, "%Y-%m-%dT%H")
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(
-            f"Invalid hour format '{value}'. Expected YYYY-MM-DDTHH."
-        ) from exc
-    return dt.replace(tzinfo=timezone.utc)
 
 
 def build_input_paths(
@@ -50,17 +44,8 @@ def build_input_paths(
     input_root: str | None = None,
 ) -> list[str]:
     """Build exact URIs for every UTC hour in [start, end] inclusive."""
-    base = input_root.rstrip("/") if input_root else f"{scheme}://{bucket}/raw/pageviews"
-    paths: list[str] = []
-    current = start
-    while current <= end:
-        filename = f"pageviews-{current.strftime('%Y%m%d-%H')}0000.gz"
-        paths.append(
-            f"{base}/year={current.strftime('%Y')}/month={current.strftime('%m')}/"
-            f"day={current.strftime('%d')}/hour={current.strftime('%H')}/{filename}"
-        )
-        current += timedelta(hours=1)
-    return paths
+    prefix = input_root.rstrip("/") if input_root else f"{scheme}://{bucket}/raw/pageviews"
+    return [build_s3_key(current, prefix=prefix) for current in iter_hours(start, end)]
 
 
 def partition_existing_paths(
@@ -101,41 +86,21 @@ def create_spark_session(
     catalog_type: str = "hadoop",
     warehouse_prefix: str = "iceberg-warehouse",
     warehouse_uri: str | None = None,
+    catalog_uri: str | None = None,
 ) -> SparkSession:
-    """Create a SparkSession configured for Apache Iceberg (Hadoop S3A/local or AWS Glue)."""
-    builder = (
-        SparkSession.builder.appName(app_name)
-        .config("spark.sql.session.timeZone", "UTC")
-        .config(
-            "spark.sql.extensions",
-            "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions",
-        )
-        .config("spark.sql.catalog.lakehouse", "org.apache.iceberg.spark.SparkCatalog")
-        .config("spark.sql.catalog.lakehouse.cache-enabled", "false")
-        .config("spark.sql.sources.partitionOverwriteMode", "dynamic")
+    """Create a SparkSession configured for Apache Iceberg (HadoopCatalog or REST Catalog)."""
+    return create_iceberg_spark_session(
+        bucket,
+        region,
+        app_name,
+        catalog_type=catalog_type,
+        catalog_uri=catalog_uri,
+        warehouse_prefix=warehouse_prefix,
+        warehouse_uri=warehouse_uri,
+        dynamic_partition_overwrite=True,
+        cache_enabled=False,
+        fast_upload=True,
     )
-    if catalog_type == "glue":
-        warehouse_path = warehouse_uri or f"s3://{bucket}/{warehouse_prefix}"
-        builder = (
-            builder.config(
-                "spark.sql.catalog.lakehouse.catalog-impl",
-                "org.apache.iceberg.aws.glue.GlueCatalog",
-            )
-            .config(
-                "spark.sql.catalog.lakehouse.io-impl",
-                "org.apache.iceberg.aws.s3.S3FileIO",
-            )
-            .config("spark.sql.catalog.lakehouse.warehouse", warehouse_path)
-            .config("spark.sql.catalog.lakehouse.client.region", region)
-        )
-    else:
-        warehouse_path = warehouse_uri or f"s3a://{bucket}/{warehouse_prefix}"
-        builder = builder.config("spark.sql.catalog.lakehouse.type", "hadoop").config(
-            "spark.sql.catalog.lakehouse.warehouse", warehouse_path
-        )
-        if warehouse_path.startswith("s3a://"):
-            builder = apply_s3a_configs(builder, region, fast_upload=True)
-    return builder.getOrCreate()
 
 
 def safe_url_decode_expr(col_name: str = "page_title"):
@@ -242,8 +207,6 @@ def transform_raw_to_silver(spark: SparkSession, input_paths: list[str]) -> Data
     return silver_df
 
 
-_T = TypeVar("_T")
-
 SILVER_TBLPROPERTIES: dict[str, str] = {
     "format-version": "2",
     "write.format.default": "parquet",
@@ -253,57 +216,10 @@ SILVER_TBLPROPERTIES: dict[str, str] = {
     "write.merge.mode": "copy-on-write",
 }
 
-_CONCURRENCY_ERROR_MARKERS: tuple[str, ...] = (
-    "CommitFailedException",
-    "ValidationException",
-    "concurrent",
-    "Cannot commit",
-    "branch main has changed",
-    "Found conflicting files",
-    "Failed to commit",
-)
-
 
 def _normalize_utc_hour(dt: datetime) -> datetime:
     dt_utc = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
     return dt_utc.replace(minute=0, second=0, microsecond=0)
-
-
-def _is_iceberg_concurrency_conflict(exc: BaseException) -> bool:
-    seen: set[int] = set()
-    cur: BaseException | None = exc
-    while cur is not None and id(cur) not in seen:
-        seen.add(id(cur))
-        text = f"{type(cur).__name__}: {cur}".lower()
-        if any(marker.lower() in text for marker in _CONCURRENCY_ERROR_MARKERS):
-            return True
-        cur = cur.__cause__ or cur.__context__
-    return False
-
-
-def run_with_iceberg_retry(
-    fn: Callable[[], _T],
-    max_retries: int = 3,
-    base_delay: float = 0.5,
-) -> _T:
-    """Execute an Iceberg write with bounded jittered exponential backoff on commit conflicts."""
-    attempt = 0
-    while True:
-        try:
-            return fn()
-        except Exception as exc:
-            if attempt >= max_retries or not _is_iceberg_concurrency_conflict(exc):
-                raise
-            delay = base_delay * (2**attempt) + random.uniform(0.0, 0.25)
-            logger.warning(
-                "Iceberg commit conflict on attempt %d/%d (%s); retrying in %.2fs",
-                attempt + 1,
-                max_retries + 1,
-                type(exc).__name__,
-                delay,
-            )
-            time.sleep(delay)
-            attempt += 1
 
 
 def build_silver_hour_predicate(
@@ -351,22 +267,6 @@ def extract_hour_from_raw_path(raw_path: str) -> datetime | None:
     if not m:
         return None
     return datetime.strptime(m.group(1), "%Y%m%d-%H").replace(tzinfo=timezone.utc)
-
-
-def write_text_hadoop_fs(spark: SparkSession, uri: str, content: str) -> None:
-    """Write UTF-8 text atomically to S3/S3A or local FS via Spark's Hadoop FileSystem."""
-    jvm = spark._jvm
-    hconf = spark._jsc.hadoopConfiguration()
-    path = jvm.org.apache.hadoop.fs.Path(uri)
-    fs = path.getFileSystem(hconf)
-    parent = path.getParent()
-    if parent is not None and not fs.exists(parent):
-        fs.mkdirs(parent)
-    out = fs.create(path, True)
-    try:
-        out.write(content.encode("utf-8"))
-    finally:
-        out.close()
 
 
 def build_hourly_coverage_records(
@@ -558,7 +458,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="Transform raw Wikimedia pageviews into curated Apache Iceberg Silver table."
     )
     parser.add_argument("--bucket", required=True, help="S3 lakehouse bucket name")
-    parser.add_argument("--region", default="ap-southeast-2", help="AWS region")
+    parser.add_argument("--region", default="sg-sin-1", help="Object storage region")
     parser.add_argument("--start", required=True, type=parse_utc_hour, help="Start UTC hour (YYYY-MM-DDTHH)")
     parser.add_argument("--end", required=True, type=parse_utc_hour, help="End UTC hour inclusive (YYYY-MM-DDTHH)")
     parser.add_argument(
@@ -574,9 +474,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--catalog-type",
-        choices=["hadoop", "glue"],
+        choices=["hadoop", "rest"],
         default="hadoop",
-        help="Iceberg catalog backend (hadoop for local/single-node, glue for distributed EMR)",
+        help="Iceberg catalog backend ('hadoop' or 'rest')",
+    )
+    parser.add_argument(
+        "--catalog-uri",
+        default=os.getenv("ICEBERG_CATALOG_URI", ""),
+        help="Iceberg REST catalog endpoint URI (required when --catalog-type=rest)",
     )
     parser.add_argument(
         "--warehouse-prefix",
@@ -617,7 +522,7 @@ def main(argv: list[str] | None = None) -> int:
         logger.error("--max-corrupt-ratio must be in [0.0, 1.0]")
         return 2
 
-    scheme = "s3" if args.catalog_type == "glue" else "s3a"
+    scheme = "s3a"
     warehouse_root = f"{scheme}://{args.bucket}/{args.warehouse_prefix}"
     coverage_dir = args.coverage_dir or f"{warehouse_root.rstrip('/')}/manifests/silver/hourly_coverage"
     candidate_paths = build_input_paths(args.bucket, args.start, args.end, scheme=scheme)
@@ -629,6 +534,7 @@ def main(argv: list[str] | None = None) -> int:
         catalog_type=args.catalog_type,
         warehouse_prefix=args.warehouse_prefix,
         warehouse_uri=warehouse_root,
+        catalog_uri=args.catalog_uri or None,
     )
     staged_df = None
     try:

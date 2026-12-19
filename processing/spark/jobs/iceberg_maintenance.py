@@ -4,13 +4,14 @@ import argparse
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+import os
 from pathlib import Path
 import sys
 from typing import Any, Callable
 
 from pyspark.sql import SparkSession
 
-from processing.common.s3a import apply_s3a_configs
+from processing.common.spark_utils import create_iceberg_spark_session
 
 logging.basicConfig(
     level=logging.INFO,
@@ -37,39 +38,20 @@ def create_spark_session(
     catalog_type: str = "hadoop",
     warehouse_prefix: str = "iceberg-warehouse",
     warehouse_uri: str | None = None,
+    catalog_uri: str | None = None,
 ) -> SparkSession:
     """Create a SparkSession configured for Iceberg catalog maintenance procedures."""
-    builder = (
-        SparkSession.builder.appName(app_name)
-        .config("spark.sql.session.timeZone", "UTC")
-        .config(
-            "spark.sql.extensions",
-            "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions",
-        )
-        .config("spark.sql.catalog.lakehouse", "org.apache.iceberg.spark.SparkCatalog")
+    return create_iceberg_spark_session(
+        bucket,
+        region,
+        app_name,
+        catalog_type=catalog_type,
+        catalog_uri=catalog_uri,
+        warehouse_prefix=warehouse_prefix,
+        warehouse_uri=warehouse_uri,
+        cache_enabled=None,
+        fast_upload=False,
     )
-    if catalog_type == "glue":
-        warehouse_path = warehouse_uri or f"s3://{bucket}/{warehouse_prefix}"
-        builder = (
-            builder.config(
-                "spark.sql.catalog.lakehouse.catalog-impl",
-                "org.apache.iceberg.aws.glue.GlueCatalog",
-            )
-            .config(
-                "spark.sql.catalog.lakehouse.io-impl",
-                "org.apache.iceberg.aws.s3.S3FileIO",
-            )
-            .config("spark.sql.catalog.lakehouse.warehouse", warehouse_path)
-            .config("spark.sql.catalog.lakehouse.client.region", region)
-        )
-    else:
-        warehouse_path = warehouse_uri or f"s3a://{bucket}/{warehouse_prefix}"
-        builder = builder.config("spark.sql.catalog.lakehouse.type", "hadoop").config(
-            "spark.sql.catalog.lakehouse.warehouse", warehouse_path
-        )
-        if warehouse_path.startswith("s3a://"):
-            builder = apply_s3a_configs(builder, region, fast_upload=False)
-    return builder.getOrCreate()
 
 
 def _parse_iso_utc(raw: str | None) -> datetime | None:
@@ -562,12 +544,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="Safe metrics-driven Apache Iceberg table maintenance (compact, expire, orphans)."
     )
     parser.add_argument("--bucket", required=True, help="S3 lakehouse bucket name")
-    parser.add_argument("--region", default="ap-southeast-2", help="AWS region")
+    parser.add_argument("--region", default="sg-sin-1", help="Object storage region")
     parser.add_argument(
         "--catalog-type",
-        choices=["hadoop", "glue"],
+        choices=["hadoop", "rest"],
         default="hadoop",
-        help="Iceberg catalog backend",
+        help="Iceberg catalog backend ('hadoop' or 'rest')",
+    )
+    parser.add_argument(
+        "--catalog-uri",
+        default=os.getenv("ICEBERG_CATALOG_URI", ""),
+        help="Iceberg REST catalog endpoint URI (required when --catalog-type=rest)",
     )
     parser.add_argument(
         "--warehouse-prefix",
@@ -648,7 +635,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 2
 
-    scheme = "s3" if args.catalog_type == "glue" else "s3a"
+    scheme = "s3a"
     warehouse_root = f"{scheme}://{args.bucket}/{args.warehouse_prefix}"
     tables = [t.strip() for t in args.tables.split(",") if t.strip()]
 
@@ -659,6 +646,7 @@ def main(argv: list[str] | None = None) -> int:
         catalog_type=args.catalog_type,
         warehouse_prefix=args.warehouse_prefix,
         warehouse_uri=warehouse_root,
+        catalog_uri=args.catalog_uri or None,
     )
     try:
         protected = collect_protected_snapshots(

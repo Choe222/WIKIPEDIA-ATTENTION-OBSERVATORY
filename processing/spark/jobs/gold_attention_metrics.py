@@ -4,6 +4,7 @@ import argparse
 from datetime import date, datetime, timedelta, timezone
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import sys
@@ -19,7 +20,8 @@ from processing.common.manifest import (
     parse_utc_hour_iso,
     validate_publication_manifest,
 )
-from processing.common.s3a import apply_s3a_configs
+from processing.common.spark_utils import create_iceberg_spark_session, write_text_hadoop_fs
+from processing.common.time_utils import parse_utc_date
 
 try:
     from pyspark import StorageLevel
@@ -47,16 +49,6 @@ GOLD_TABLES: dict[str, str] = {
 }
 
 
-def parse_utc_date(value: str) -> date:
-    """Parse YYYY-MM-DD into a date object."""
-    try:
-        return datetime.strptime(value, "%Y-%m-%d").date()
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(
-            f"Invalid date format '{value}'. Expected YYYY-MM-DD."
-        ) from exc
-
-
 def parse_fence_token(value: str | None) -> int | str | None:
     """Parse optional fence token as int when numeric, otherwise non-empty string."""
     if value is None or value == "":
@@ -76,41 +68,23 @@ def create_spark_session(
     catalog_type: str = "hadoop",
     warehouse_prefix: str = "iceberg-warehouse",
     warehouse_uri: str | None = None,
+    source_warehouse_prefix: str | None = None,
+    catalog_uri: str | None = None,
 ) -> SparkSession:
-    """Create a SparkSession configured for Apache Iceberg (Hadoop S3A/local or AWS Glue)."""
-    builder = (
-        SparkSession.builder.appName(app_name)
-        .config("spark.sql.session.timeZone", "UTC")
-        .config(
-            "spark.sql.extensions",
-            "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions",
-        )
-        .config("spark.sql.catalog.lakehouse", "org.apache.iceberg.spark.SparkCatalog")
-        .config("spark.sql.catalog.lakehouse.cache-enabled", "false")
-        .config("spark.sql.sources.partitionOverwriteMode", "dynamic")
+    """Create a SparkSession configured for Apache Iceberg (HadoopCatalog or REST Catalog)."""
+    return create_iceberg_spark_session(
+        bucket,
+        region,
+        app_name,
+        catalog_type=catalog_type,
+        catalog_uri=catalog_uri,
+        warehouse_prefix=warehouse_prefix,
+        warehouse_uri=warehouse_uri,
+        dynamic_partition_overwrite=True,
+        cache_enabled=False,
+        fast_upload=True,
+        source_warehouse_prefix=source_warehouse_prefix,
     )
-    if catalog_type == "glue":
-        warehouse_path = warehouse_uri or f"s3://{bucket}/{warehouse_prefix}"
-        builder = (
-            builder.config(
-                "spark.sql.catalog.lakehouse.catalog-impl",
-                "org.apache.iceberg.aws.glue.GlueCatalog",
-            )
-            .config(
-                "spark.sql.catalog.lakehouse.io-impl",
-                "org.apache.iceberg.aws.s3.S3FileIO",
-            )
-            .config("spark.sql.catalog.lakehouse.warehouse", warehouse_path)
-            .config("spark.sql.catalog.lakehouse.client.region", region)
-        )
-    else:
-        warehouse_path = warehouse_uri or f"s3a://{bucket}/{warehouse_prefix}"
-        builder = builder.config("spark.sql.catalog.lakehouse.type", "hadoop").config(
-            "spark.sql.catalog.lakehouse.warehouse", warehouse_path
-        )
-        if warehouse_path.startswith("s3a://"):
-            builder = apply_s3a_configs(builder, region, fast_upload=True)
-    return builder.getOrCreate()
 
 
 def build_hourly_pages(
@@ -385,6 +359,11 @@ def _ensure_column(spark: SparkSession, table_name: str, col_name: str, col_type
     """Idempotently add a column to an existing Iceberg table during schema evolution."""
     existing = {f.name for f in spark.table(table_name).schema.fields}
     if col_name not in existing:
+        manifest["source_silver_snapshot_id"] = args.source_silver_snapshot.strip() or str(silver_snap_before or "")
+        manifest["source_silver_snapshot_after"] = str(silver_snap_after or "")
+        if args.manifest_out:
+            Path(args.manifest_out).write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
         logger.info("Evolving schema of %s: adding column %s %s", table_name, col_name, col_type)
         spark.sql(f"ALTER TABLE {table_name} ADD COLUMNS ({col_name} {col_type})")
 
@@ -681,22 +660,6 @@ def validate_gold_invariants(
     }
 
 
-def write_text_hadoop_fs(spark: SparkSession, uri: str, content: str) -> None:
-    """Write UTF-8 text atomically to S3/S3A or local FS via Spark's Hadoop FileSystem."""
-    jvm = spark._jvm
-    hconf = spark._jsc.hadoopConfiguration()
-    path = jvm.org.apache.hadoop.fs.Path(uri)
-    fs = path.getFileSystem(hconf)
-    parent = path.getParent()
-    if parent is not None and not fs.exists(parent):
-        fs.mkdirs(parent)
-    out = fs.create(path, True)
-    try:
-        out.write(content.encode("utf-8"))
-    finally:
-        out.close()
-
-
 def read_text_hadoop_fs(spark: SparkSession | None, uri: str) -> str | None:
     """Read UTF-8 text from local filesystem or Spark Hadoop FileSystem; return None if absent."""
     if spark is None or uri.startswith("file://") or "://" not in uri:
@@ -904,7 +867,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="Build Gold daily aggregates and attention burst classifications from Silver Iceberg."
     )
     parser.add_argument("--bucket", required=True, help="S3 lakehouse bucket name")
-    parser.add_argument("--region", default="ap-southeast-2", help="AWS region")
+    parser.add_argument("--region", default="sg-sin-1", help="Object storage region")
     parser.add_argument("--start-date", required=True, type=parse_utc_date, help="Start UTC date (YYYY-MM-DD)")
     parser.add_argument("--end-date", required=True, type=parse_utc_date, help="End UTC date inclusive (YYYY-MM-DD)")
     parser.add_argument("--silver-table", default="lakehouse.silver.pageviews_hourly", help="Source Silver Iceberg table")
@@ -932,14 +895,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--catalog-type",
-        choices=["hadoop", "glue"],
+        choices=["hadoop", "rest"],
         default="hadoop",
-        help="Iceberg catalog backend (hadoop for local/single-node, glue for distributed EMR)",
+        help="Iceberg catalog backend ('hadoop' or 'rest')",
+    )
+    parser.add_argument(
+        "--catalog-uri",
+        default=os.getenv("ICEBERG_CATALOG_URI", ""),
+        help="Iceberg REST catalog endpoint URI (required when --catalog-type=rest)",
     )
     parser.add_argument(
         "--warehouse-prefix",
         default="iceberg-warehouse",
-        help="S3 prefix for the Iceberg warehouse root",
+        help="S3 prefix for the target Iceberg warehouse root",
+    )
+    parser.add_argument(
+        "--source-warehouse-prefix",
+        default="",
+        help="Optional read-only S3 warehouse prefix for source Silver table (defaults to --warehouse-prefix)",
+    )
+    parser.add_argument(
+        "--source-silver-snapshot",
+        default="",
+        help="Optional Iceberg snapshot_id to pin source Silver reads before computing Gold",
     )
     parser.add_argument(
         "--run-id",
@@ -1022,11 +1000,16 @@ def main(argv: list[str] | None = None) -> int:
         args.end_date + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc
     )
 
-    scheme = "s3" if args.catalog_type == "glue" else "s3a"
+    scheme = "s3a"
     warehouse_root = f"{scheme}://{args.bucket}/{args.warehouse_prefix}"
+    src_prefix = args.source_warehouse_prefix.strip("/") if args.source_warehouse_prefix.strip("/") else args.warehouse_prefix.strip("/")
+    source_warehouse_root = f"{scheme}://{args.bucket}/{src_prefix}"
+    resolved_silver_table = args.silver_table
+    if src_prefix != args.warehouse_prefix.strip("/") and resolved_silver_table.startswith("lakehouse."):
+        resolved_silver_table = "source_lakehouse." + resolved_silver_table[len("lakehouse."):]
     coverage_dir_uri = (
         args.silver_coverage_dir
-        or f"{warehouse_root.rstrip('/')}/manifests/silver/hourly_coverage"
+        or f"{source_warehouse_root.rstrip('/')}/manifests/silver/hourly_coverage"
     )
     cutoff_hour = compute_cutoff_hour(
         end_date=args.end_date,
@@ -1040,6 +1023,8 @@ def main(argv: list[str] | None = None) -> int:
         catalog_type=args.catalog_type,
         warehouse_prefix=args.warehouse_prefix,
         warehouse_uri=warehouse_root,
+        source_warehouse_prefix=src_prefix if src_prefix != args.warehouse_prefix.strip("/") else None,
+        catalog_uri=args.catalog_uri or None,
     )
     silver_df = None
     hourly_pages = None
@@ -1052,22 +1037,39 @@ def main(argv: list[str] | None = None) -> int:
             else StorageLevel.MEMORY_AND_DISK
         )
 
+        silver_snap_before = get_latest_snapshot_id(spark, resolved_silver_table)
+        silver_reader = spark.read
+        if args.source_silver_snapshot.strip():
+            silver_reader = silver_reader.option("snapshot-id", args.source_silver_snapshot.strip())
+            base_silver_df = silver_reader.table(resolved_silver_table)
+        else:
+            base_silver_df = spark.table(resolved_silver_table)
+
+        req_silver_cols = {"event_hour", "language", "platform", "page_title", "view_count"}
+        missing_silver_cols = sorted(req_silver_cols - set(base_silver_df.columns))
+        if missing_silver_cols:
+            raise RuntimeError(f"Source Silver table {resolved_silver_table} missing columns: {missing_silver_cols}")
+
         if args.certify_only:
             start_ts = datetime.combine(
                 args.start_date, datetime.min.time(), tzinfo=timezone.utc
             )
-            silver_df = spark.table(args.silver_table).filter(
+            silver_df = base_silver_df.filter(
                 (F.col("event_hour") >= F.lit(start_ts))
                 & (F.col("event_hour") < F.lit(read_end_ts))
             )
         else:
             silver_df = (
-                spark.table(args.silver_table)
-                .filter(
+                base_silver_df.filter(
                     (F.col("event_hour") >= F.lit(read_start_ts))
                     & (F.col("event_hour") < F.lit(read_end_ts))
                 )
                 .persist(storage_level)
+            )
+        silver_snap_after = get_latest_snapshot_id(spark, resolved_silver_table)
+        if not args.source_silver_snapshot.strip() and silver_snap_before != silver_snap_after:
+            raise RuntimeError(
+                f"Source Silver snapshot changed during unpinned read: {silver_snap_before} -> {silver_snap_after}"
             )
 
         coverage = collect_silver_coverage(
@@ -1178,6 +1180,11 @@ def main(argv: list[str] | None = None) -> int:
             coverage=coverage,
             update_latest=not args.no_update_latest,
         )
+
+        manifest["source_silver_snapshot_id"] = args.source_silver_snapshot.strip() or str(silver_snap_before or "")
+        manifest["source_silver_snapshot_after"] = str(silver_snap_after or "")
+        if args.manifest_out:
+            Path(args.manifest_out).write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
         logger.info(
             "DONE run_id=%s coverage=%s (%d/%dh) publication=%s daily=%d hourly_summary=%d hourly_top=%d bursts=%d for %s..%s",
