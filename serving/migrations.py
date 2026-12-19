@@ -5,10 +5,19 @@ from datetime import date, datetime, timedelta, timezone
 import json
 import logging
 import os
+from pathlib import Path
 import re
 import sys
 from typing import Any
 import uuid
+
+try:
+    from processing.common.time_utils import coerce_utc_datetime as _parse_utc_dt
+except ImportError:
+    _repo_root = str(Path(__file__).resolve().parents[1])
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
+    from processing.common.time_utils import coerce_utc_datetime as _parse_utc_dt
 
 logger = logging.getLogger(__name__)
 
@@ -283,25 +292,6 @@ def validate_table_prefix(table_prefix: str) -> str:
 
 
 _EPOCH_MIN = datetime.min.replace(tzinfo=timezone.utc)
-
-
-def _parse_utc_dt(value: Any) -> datetime | None:
-    if value is None or value == "":
-        return None
-    if isinstance(value, datetime):
-        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
-    if not isinstance(value, str):
-        return None
-    text = value.strip()
-    if not text:
-        return None
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 
 def _pub_sort_key(row: dict[str, Any]) -> tuple[datetime, str, str]:

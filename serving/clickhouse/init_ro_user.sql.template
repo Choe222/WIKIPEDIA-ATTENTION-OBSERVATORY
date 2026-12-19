@@ -2,7 +2,7 @@
 --
 -- Usage:
 --   1. Replace '__REPLACE_WITH_STRONG_PASSWORD__' with a high-entropy secret
---      managed via AWS Secrets Manager / SSM Parameter Store or .env (never commit real secrets).
+--      managed via a Kubernetes Secret or private .env file (never commit real secrets).
 --   2. Apply to ClickHouse as an administrative user before exposing the dashboard:
 --        sed "s/__REPLACE_WITH_STRONG_PASSWORD__/${CH_RO_PASSWORD}/g" \
 --          serving/clickhouse/init_ro_user.sql.template | clickhouse-client --multiquery
@@ -16,7 +16,7 @@
 --
 -- TLS Notes:
 --   - Terminate TLS either directly in ClickHouse (`https_port` 8443 + `openSSL.server`
---     certificate/key) or via an internal TLS-terminating reverse proxy (ALB/Nginx/Caddy)
+--     certificate/key) or via an internal TLS-terminating reverse proxy (Nginx/Caddy)
 --     inside a private VPC subnet.
 --   - Keep ClickHouse port 8123 bound to 127.0.0.1 or private security groups only;
 --     dashboard readers must always connect with CH_SECURE=true when traversing networks.

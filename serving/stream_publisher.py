@@ -157,10 +157,15 @@ class StreamPublisherCoordinator:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bucket", required=True)
-    parser.add_argument("--region", default="ap-southeast-2")
+    parser.add_argument("--region", default="sg-sin-1")
     parser.add_argument("--session-id", default="default")
     parser.add_argument("--manifest-uri", default="")
-    parser.add_argument("--catalog-type", choices=["hadoop", "glue"], default="hadoop")
+    parser.add_argument("--catalog-type", choices=["hadoop", "rest"], default="hadoop")
+    parser.add_argument(
+        "--catalog-uri",
+        default=os.getenv("ICEBERG_CATALOG_URI", ""),
+        help="Iceberg REST catalog endpoint URI (required when --catalog-type=rest)",
+    )
     parser.add_argument("--warehouse-prefix", default="iceberg-warehouse")
     parser.add_argument("--ch-host", default=os.getenv("CH_HOST", "clickhouse"))
     parser.add_argument("--ch-port", type=int, default=int(os.getenv("CH_PORT", "8123")))
@@ -169,12 +174,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--ch-db", default=os.getenv("CH_DB", "wiki_obs"))
     parser.add_argument("--poll-interval", type=float, default=60.0)
     parser.add_argument("--once", action="store_true", help="Poll once and exit")
+    parser.add_argument(
+        "--lock-prefix",
+        default="",
+        help="Optional S3 prefix for publisher lock files (defaults to {warehouse_prefix}/locks)",
+    )
+    parser.add_argument(
+        "--pin-prefix",
+        default="",
+        help="Optional S3 prefix for stream_active_pins.json (defaults to {warehouse_prefix}/manifests/serving)",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    endpoint_url = resolve_s3_endpoint()
+    endpoint_url = resolve_s3_endpoint(args.region)
     s3_client = boto3.client("s3", region_name=args.region, endpoint_url=endpoint_url)
     ch_client = clickhouse_connect.get_client(
         host=args.ch_host,
@@ -206,11 +221,14 @@ def main(argv: list[str] | None = None) -> int:
             catalog_type=args.catalog_type,
             warehouse_prefix=args.warehouse_prefix,
             manifest_uri=args.manifest_uri,
+            lock_prefix=args.lock_prefix,
+            pin_prefix=args.pin_prefix,
+            catalog_uri=args.catalog_uri or None,
         ),
     )
     try:
         if args.once:
-            print(json.dumps(coord.poll_once(), indent=2, sort_keys=True))
+            print(json.dumps(coord.poll_once(), indent=2, sort_keys=True, default=str))
             return 0
         coord.run_loop(poll_interval_seconds=args.poll_interval)
         return 0

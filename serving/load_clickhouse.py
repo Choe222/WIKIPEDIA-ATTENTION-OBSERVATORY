@@ -62,7 +62,15 @@ try:
         validate_publication_manifest,
         validate_stream_manifest,
     )
-    from processing.common.s3a import resolve_s3_endpoint
+    from processing.common.s3a import (
+        is_s3_not_found_error as _is_not_found_error,
+        is_s3_precondition_error as _is_precondition_failed,
+        resolve_s3_endpoint,
+    )
+    from processing.common.time_utils import (
+        coerce_utc_datetime as _coerce_utc_datetime,
+        parse_utc_date,
+    )
 except ImportError:
     _repo_root = str(Path(__file__).resolve().parents[1])
     if _repo_root not in sys.path:
@@ -75,7 +83,15 @@ except ImportError:
         validate_publication_manifest,
         validate_stream_manifest,
     )
-    from processing.common.s3a import resolve_s3_endpoint
+    from processing.common.s3a import (
+        is_s3_not_found_error as _is_not_found_error,
+        is_s3_precondition_error as _is_precondition_failed,
+        resolve_s3_endpoint,
+    )
+    from processing.common.time_utils import (
+        coerce_utc_datetime as _coerce_utc_datetime,
+        parse_utc_date,
+    )
 
 
 logging.basicConfig(
@@ -113,25 +129,6 @@ def _get_process_publisher_lock(database: str, mode: str) -> threading.Lock:
             lock = threading.Lock()
             _PUBLISHER_LOCKS[key] = lock
         return lock
-
-
-def _coerce_utc_datetime(value: Any) -> datetime | None:
-    if value is None or value == "":
-        return None
-    if isinstance(value, datetime):
-        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
-    if not isinstance(value, str):
-        return None
-    text = value.strip()
-    if not text:
-        return None
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 
 def _check_cutoff_monotonicity(
@@ -176,24 +173,58 @@ def _compute_monotonic_commit_ts(
     return commit_ts
 
 
-def _is_precondition_failed(exc: Exception) -> bool:
-    resp = getattr(exc, "response", None)
-    if isinstance(resp, dict):
-        code = str(resp.get("Error", {}).get("Code", ""))
-        if code in ("PreconditionFailed", "ConditionalRequestFailed", "412"):
-            return True
-    msg = str(exc).lower()
-    return "precondition" in msg or "412" in msg or "conditional" in msg
-
-
-def _is_not_found_error(exc: Exception) -> bool:
-    resp = getattr(exc, "response", None)
-    if isinstance(resp, dict):
-        code = str(resp.get("Error", {}).get("Code", ""))
-        if code in ("NoSuchKey", "404", "NotFound"):
-            return True
-    msg = str(exc).lower()
-    return "nosuchkey" in msg or "404" in msg
+def _put_lock_conditional(
+    s3_client: Any,
+    bucket: str,
+    lock_key: str,
+    body: bytes,
+    expected_etag: str,
+    verify_owner: str | None = None,
+) -> str:
+    """Write lock payload conditioned on ETag; verifies ownership before any Ceph-RGW fallback."""
+    try:
+        put_resp = s3_client.put_object(
+            Bucket=bucket,
+            Key=lock_key,
+            Body=body,
+            ContentType="application/json",
+            IfMatch=expected_etag,
+        )
+    except ClientError as put_exc:
+        check_resp = s3_client.get_object(Bucket=bucket, Key=lock_key)
+        cur_etag = str(check_resp.get("ETag") or "").strip()
+        if cur_etag != expected_etag:
+            raise put_exc
+        if verify_owner is not None:
+            cur_raw = check_resp["Body"].read()
+            cur_doc = json.loads(cur_raw.decode("utf-8") if isinstance(cur_raw, bytes) else cur_raw)
+            if cur_doc.get("owner_id") != verify_owner:
+                raise put_exc
+        stripped_etag = expected_etag.strip('"')
+        if stripped_etag and stripped_etag != expected_etag:
+            try:
+                put_resp = s3_client.put_object(
+                    Bucket=bucket,
+                    Key=lock_key,
+                    Body=body,
+                    ContentType="application/json",
+                    IfMatch=stripped_etag,
+                )
+            except ClientError:
+                put_resp = s3_client.put_object(
+                    Bucket=bucket,
+                    Key=lock_key,
+                    Body=body,
+                    ContentType="application/json",
+                )
+        else:
+            put_resp = s3_client.put_object(
+                Bucket=bucket,
+                Key=lock_key,
+                Body=body,
+                ContentType="application/json",
+            )
+    return str((put_resp or {}).get("ETag") or "").strip()
 
 
 @contextmanager
@@ -208,13 +239,16 @@ def acquire_publisher_lock(
     lock_ttl_seconds: int = 600,
     wait_timeout_seconds: float = 10.0,
     lock_wait_seconds: float | None = None,
+    lock_prefix: str = "",
+    renew_interval_seconds: float | None = None,
 ):
     """Serialize publishers targeting the same ClickHouse database and serving mode.
 
     Lock lease assumptions beyond ``lock_ttl_seconds`` (default 600s):
-    - Leases use a fixed S3 TTL with no background heartbeat renewal.
-    - If a paused or slow writer stalls past 600s, another publisher may reclaim the S3
-      lock atomically via conditional ``IfMatch``; late exit by the stalled writer
+    - When ``lock_ttl_seconds > 0``, a background daemon renews the S3 lease every
+      ``min(60, lock_ttl_seconds / 3)`` seconds via conditional ``IfMatch`` while work runs.
+    - If a paused or slow writer stalls (or renewal fails) past 600s, another publisher may
+      reclaim the S3 lock atomically via conditional ``IfMatch``; late exit by the stalled writer
       attempts conditional release with its own ETag and cannot delete the successor's lock.
     - Cutoff-first generation ranking in ``resolve_active_*`` / GC / pin reconciliation
       prevents an out-of-order older-cutoff commit from superseding a newer cutoff in
@@ -230,7 +264,12 @@ def acquire_publisher_lock(
 
     s3_locked = False
     acquired_etag = ""
-    lock_key = f"{warehouse_prefix.strip('/')}/locks/serving_pub_{mode}_{database}.lock.json"
+    acquired_at_iso = ""
+    state_lock = threading.Lock()
+    renew_stop = threading.Event()
+    renew_thread: threading.Thread | None = None
+    resolved_lock_prefix = lock_prefix.strip("/") or f"{warehouse_prefix.strip('/')}/locks"
+    lock_key = f"{resolved_lock_prefix}/serving_pub_{mode}_{database}.lock.json"
     holder = owner_id or f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
     try:
         if s3_client is not None and bucket and hasattr(s3_client, "put_object") and hasattr(s3_client, "get_object"):
@@ -261,6 +300,7 @@ def acquire_publisher_lock(
                         IfNoneMatch="*",
                     )
                     acquired_etag = str((put_resp or {}).get("ETag") or "").strip()
+                    acquired_at_iso = now_iso
                     s3_locked = True
                     break
                 except TypeError:
@@ -283,14 +323,10 @@ def acquire_publisher_lock(
                             exp_dt is not None and exp_dt <= datetime.now(timezone.utc)
                         )
                         if takeover_allowed and existing_etag:
-                            put_resp = s3_client.put_object(
-                                Bucket=bucket,
-                                Key=lock_key,
-                                Body=body,
-                                ContentType="application/json",
-                                IfMatch=existing_etag,
+                            acquired_etag = _put_lock_conditional(
+                                s3_client, bucket, lock_key, body, existing_etag
                             )
-                            acquired_etag = str((put_resp or {}).get("ETag") or "").strip()
+                            acquired_at_iso = now_iso
                             s3_locked = True
                             break
                     except ClientError as inner_exc:
@@ -298,55 +334,107 @@ def acquire_publisher_lock(
                             reclaimed = True
                     except Exception:
                         pass
-                    if reclaimed:
-                        continue
                     if time.monotonic() >= deadline:
                         raise RuntimeError(
                             f"Timed out waiting for S3 publisher lock s3://{bucket}/{lock_key}."
                         ) from exc
+                    if reclaimed:
+                        time.sleep(0.05)
+                        continue
                     time.sleep(0.05)
+
+            if s3_locked and acquired_etag and lock_ttl_seconds > 0:
+                interval = (
+                    min(60.0, float(lock_ttl_seconds) / 3.0)
+                    if renew_interval_seconds is None
+                    else float(renew_interval_seconds)
+                )
+                if interval > 0:
+                    def _renew_loop() -> None:
+                        nonlocal acquired_etag
+                        while not renew_stop.wait(interval):
+                            with state_lock:
+                                if not s3_locked or not acquired_etag or renew_stop.is_set():
+                                    break
+                                r_now = datetime.now(timezone.utc)
+                                r_now_iso = r_now.strftime("%Y-%m-%dT%H:%M:%SZ")
+                                r_exp_iso = (r_now + timedelta(seconds=lock_ttl_seconds)).strftime(
+                                    "%Y-%m-%dT%H:%M:%SZ"
+                                )
+                                renew_body = json.dumps(
+                                    {
+                                        "schema_version": 1,
+                                        "owner_id": holder,
+                                        "database": database,
+                                        "mode": mode,
+                                        "status": "HELD",
+                                        "acquired_at": acquired_at_iso or r_now_iso,
+                                        "expires_at": r_exp_iso,
+                                        "updated_at": r_now_iso,
+                                    },
+                                    sort_keys=True,
+                                ).encode("utf-8")
+                                try:
+                                    new_etag = _put_lock_conditional(
+                                        s3_client,
+                                        bucket,
+                                        lock_key,
+                                        renew_body,
+                                        acquired_etag,
+                                        verify_owner=holder,
+                                    )
+                                    if new_etag:
+                                        acquired_etag = new_etag
+                                except Exception as renew_exc:
+                                    logger.warning(
+                                        "Publisher lock renewal stopped for s3://%s/%s (%s)",
+                                        bucket,
+                                        lock_key,
+                                        type(renew_exc).__name__,
+                                    )
+                                    break
+
+                    renew_thread = threading.Thread(
+                        target=_renew_loop, daemon=True, name="publisher-lock-renew"
+                    )
+                    renew_thread.start()
         yield
     finally:
-        if s3_locked and acquired_etag:
-            now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            release_body = json.dumps(
-                {
-                    "schema_version": 1,
-                    "owner_id": holder,
-                    "database": database,
-                    "mode": mode,
-                    "status": "RELEASED",
-                    "expires_at": now_iso,
-                    "updated_at": now_iso,
-                },
-                sort_keys=True,
-            ).encode("utf-8")
-            try:
-                s3_client.put_object(
-                    Bucket=bucket,
-                    Key=lock_key,
-                    Body=release_body,
-                    ContentType="application/json",
-                    IfMatch=acquired_etag,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "Publisher lock release skipped or lost ownership for s3://%s/%s (%s)",
-                    bucket,
-                    lock_key,
-                    type(exc).__name__,
-                )
+        renew_stop.set()
+        if renew_thread is not None:
+            renew_thread.join(timeout=2.0)
+        with state_lock:
+            if s3_locked and acquired_etag:
+                now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                release_body = json.dumps(
+                    {
+                        "schema_version": 1,
+                        "owner_id": holder,
+                        "database": database,
+                        "mode": mode,
+                        "status": "RELEASED",
+                        "expires_at": now_iso,
+                        "updated_at": now_iso,
+                    },
+                    sort_keys=True,
+                ).encode("utf-8")
+                try:
+                    _put_lock_conditional(
+                        s3_client,
+                        bucket,
+                        lock_key,
+                        release_body,
+                        acquired_etag,
+                        verify_owner=holder,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Publisher lock release skipped or lost ownership for s3://%s/%s (%s)",
+                        bucket,
+                        lock_key,
+                        type(exc).__name__,
+                    )
         proc_lock.release()
-
-
-def parse_utc_date(value: str) -> date:
-    """Parse YYYY-MM-DD into a date object."""
-    try:
-        return datetime.strptime(value, "%Y-%m-%d").date()
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(
-            f"Invalid date format '{value}'. Expected YYYY-MM-DD."
-        ) from exc
 
 
 def _coerce_expiry_utc(expiry: Any) -> datetime | None:
@@ -377,7 +465,7 @@ def get_iceberg_s3_properties_with_expiry(
     session = boto3.Session(region_name=region)
     creds = session.get_credentials()
     if creds is None:
-        raise RuntimeError("No AWS credentials found in environment, ~/.aws, or IMDSv2.")
+        raise RuntimeError("Missing object storage credentials.")
     frozen = creds.get_frozen_credentials()
     props = {
         "s3.region": region,
@@ -386,7 +474,7 @@ def get_iceberg_s3_properties_with_expiry(
     }
     if frozen.token:
         props["s3.session-token"] = frozen.token
-    s3_endpoint = resolve_s3_endpoint()
+    s3_endpoint = resolve_s3_endpoint(region)
     if s3_endpoint:
         props["s3.endpoint"] = s3_endpoint
         props["s3.path-style-access"] = (
@@ -566,23 +654,39 @@ def load_iceberg_static_table(
     table: str,
     catalog_type: str = "hadoop",
     warehouse_prefix: str = "iceberg-warehouse",
-    glue_client=None,
     s3_properties: dict[str, str] | None = None,
+    catalog_uri: str | None = None,
 ) -> StaticTable:
-    """Resolve Iceberg metadata from HadoopCatalog or AWS Glue using fresh credentials."""
-    if catalog_type == "glue":
-        glue = glue_client or boto3.client("glue", region_name=region)
-        resp = glue.get_table(DatabaseName=namespace, Name=table)
-        metadata_uri = resp["Table"]["Parameters"]["metadata_location"]
-    else:
-        hint_key = f"{warehouse_prefix}/{namespace}/{table}/metadata/version-hint.text"
-        hint_obj = s3_client.get_object(Bucket=bucket, Key=hint_key)
-        version = hint_obj["Body"].read().decode("utf-8").strip()
-        metadata_uri = (
-            f"s3://{bucket}/{warehouse_prefix}/{namespace}/{table}/metadata/v{version}.metadata.json"
-        )
-    logger.info("Resolved Iceberg metadata (%s): %s", catalog_type, metadata_uri)
+    """Resolve Iceberg table from HadoopCatalog metadata or an Iceberg REST Catalog."""
     props = s3_properties if s3_properties is not None else get_iceberg_s3_properties(region)
+    if catalog_type == "rest":
+        resolved_uri = (catalog_uri or os.getenv("ICEBERG_CATALOG_URI", "")).strip()
+        if not resolved_uri:
+            raise ValueError(
+                "catalog_type='rest' requires catalog_uri (--catalog-uri or ICEBERG_CATALOG_URI)."
+            )
+        from pyiceberg.catalog import load_catalog
+
+        cat = load_catalog(
+            "lakehouse",
+            type="rest",
+            uri=resolved_uri,
+            warehouse=f"s3://{bucket}/{warehouse_prefix.strip('/')}",
+            **props,
+        )
+        logger.info("Resolved Iceberg table (%s): %s.%s via %s", catalog_type, namespace, table, resolved_uri)
+        return cat.load_table(f"{namespace}.{table}")
+
+    if catalog_type != "hadoop":
+        raise ValueError(f"Unsupported catalog_type='{catalog_type}'. Supported types: 'hadoop', 'rest'.")
+
+    hint_key = f"{warehouse_prefix}/{namespace}/{table}/metadata/version-hint.text"
+    hint_obj = s3_client.get_object(Bucket=bucket, Key=hint_key)
+    version = hint_obj["Body"].read().decode("utf-8").strip()
+    metadata_uri = (
+        f"s3://{bucket}/{warehouse_prefix}/{namespace}/{table}/metadata/v{version}.metadata.json"
+    )
+    logger.info("Resolved Iceberg metadata (%s): %s", catalog_type, metadata_uri)
     return StaticTable.from_metadata(metadata_uri, properties=props)
 
 
@@ -791,6 +895,7 @@ def _load_static_table_compat(
     warehouse_prefix: str,
     s3_properties: dict[str, str] | None = None,
     ice_namespace: str = "gold",
+    catalog_uri: str | None = None,
 ) -> StaticTable:
     sig = inspect.signature(load_iceberg_static_table)
     kwargs: dict[str, Any] = {
@@ -799,6 +904,8 @@ def _load_static_table_compat(
     }
     if "s3_properties" in sig.parameters and s3_properties is not None:
         kwargs["s3_properties"] = s3_properties
+    if "catalog_uri" in sig.parameters and catalog_uri is not None:
+        kwargs["catalog_uri"] = catalog_uri
     return load_iceberg_static_table(
         s3_client,
         bucket,
@@ -828,6 +935,7 @@ def sync_table(
     cred_manager: CredentialRefreshManager | None = None,
     max_token_retries: int = 3,
     ice_namespace: str = "gold",
+    catalog_uri: str | None = None,
 ) -> int:
     """Stream one Iceberg Gold/Stream table day-by-day into ClickHouse with credential refresh."""
     database = validate_identifier(database)
@@ -850,6 +958,7 @@ def sync_table(
                         warehouse_prefix=warehouse_prefix,
                         s3_properties=props,
                         ice_namespace=ice_namespace,
+                        catalog_uri=catalog_uri,
                     )
                 chunks = _iter_arrow_chunks(
                     table=table,
@@ -970,6 +1079,7 @@ def write_active_pins(
     bucket: str,
     warehouse_prefix: str,
     retained_generations: list[dict[str, Any]],
+    pin_prefix: str = "",
 ) -> str:
     """Write `manifests/serving/active_pins.json` so Iceberg maintenance protects active generations."""
     payload = {
@@ -985,7 +1095,8 @@ def write_active_pins(
             for g in retained_generations
         ],
     }
-    key = f"{warehouse_prefix.strip('/')}/manifests/serving/active_pins.json"
+    resolved_pin_prefix = pin_prefix.strip("/") or f"{warehouse_prefix.strip('/')}/manifests/serving"
+    key = f"{resolved_pin_prefix}/active_pins.json"
     s3_client.put_object(
         Bucket=bucket,
         Key=key,
@@ -1143,6 +1254,7 @@ def reconcile_active_pins(
     gc_grace_seconds: int = 3600,
     now_utc: datetime | None = None,
     stream: bool = False,
+    pin_prefix: str = "",
 ) -> dict[str, Any]:
     """Recompute retained committed generations from ClickHouse and rewrite active pins without reloading tables."""
     database = validate_identifier(database)
@@ -1161,6 +1273,7 @@ def reconcile_active_pins(
         bucket=bucket,
         warehouse_prefix=warehouse_prefix,
         retained_generations=retained,
+        pin_prefix=pin_prefix,
     )
     return {
         "status": "ok",
@@ -1271,6 +1384,7 @@ def _run_post_commit_maintenance(
     warehouse_prefix: str,
     stream: bool,
     generation_id: str = "",
+    pin_prefix: str = "",
 ) -> dict[str, Any]:
     """Isolate post-commit GC and pin updates so object-store errors never fail a committed publication."""
     warnings: list[str] = []
@@ -1311,6 +1425,7 @@ def _run_post_commit_maintenance(
                 retain_generations=retain_generations,
                 gc_grace_seconds=gc_grace_seconds,
                 stream=stream,
+                pin_prefix=pin_prefix,
             )
             pin_sync_status = "synced"
             pins_uri = pin_res["pins_uri"]
@@ -1362,6 +1477,9 @@ def publish_generation_atomically(
     retain_generations: int = 5,
     gc_grace_seconds: int = 3600,
     allow_rollback: bool = False,
+    lock_prefix: str = "",
+    pin_prefix: str = "",
+    catalog_uri: str | None = None,
 ) -> dict[str, Any]:
     """Publish a complete 5-table immutable generation and flip `publication_log` atomically."""
     database = validate_identifier(database)
@@ -1383,6 +1501,7 @@ def publish_generation_atomically(
         warehouse_prefix=warehouse_prefix,
         database=database,
         mode="batch",
+        lock_prefix=lock_prefix,
     ):
         prev_gen = resolve_active_generation(ch_client, database=database)
         _check_cutoff_monotonicity(prev_gen, manifest, allow_rollback=allow_rollback)
@@ -1437,6 +1556,7 @@ def publish_generation_atomically(
                     batch_rows=batch_rows,
                     summary_table_short=f"{table_prefix}daily_traffic_summary",
                     cred_manager=cred_manager,
+                    catalog_uri=catalog_uri,
                 )
 
             _verify_generation_cross_table_totals(
@@ -1551,6 +1671,7 @@ def publish_generation_atomically(
             warehouse_prefix=warehouse_prefix,
             stream=False,
             generation_id=generation_id,
+            pin_prefix=pin_prefix,
         )
 
     return {
@@ -1571,6 +1692,7 @@ def write_stream_active_pins(
     bucket: str,
     warehouse_prefix: str,
     retained_generations: list[dict[str, Any]],
+    pin_prefix: str = "",
 ) -> str:
     """Write `manifests/serving/stream_active_pins.json` protecting active stream snapshots."""
     payload = {
@@ -1587,7 +1709,8 @@ def write_stream_active_pins(
             for g in retained_generations
         ],
     }
-    key = f"{warehouse_prefix.strip('/')}/manifests/serving/stream_active_pins.json"
+    resolved_pin_prefix = pin_prefix.strip("/") or f"{warehouse_prefix.strip('/')}/manifests/serving"
+    key = f"{resolved_pin_prefix}/stream_active_pins.json"
     s3_client.put_object(
         Bucket=bucket,
         Key=key,
@@ -1687,11 +1810,13 @@ def _pins_registry_covers_generation(
     pinned_snapshots: dict[str, int],
     *,
     stream: bool,
+    pin_prefix: str = "",
 ) -> bool:
     if s3_client is None or not bucket or not hasattr(s3_client, "get_object"):
         return False
     fname = "stream_active_pins.json" if stream else "active_pins.json"
-    key = f"{warehouse_prefix.strip('/')}/manifests/serving/{fname}"
+    base_prefix = pin_prefix.strip("/") or f"{warehouse_prefix.strip('/')}/manifests/serving"
+    key = f"{base_prefix}/{fname}"
     try:
         resp = s3_client.get_object(Bucket=bucket, Key=key)
         raw_body = resp["Body"].read()
@@ -1722,6 +1847,9 @@ def publish_stream_generation_atomically(
     fence_check=None,
     ice_namespace: str = "streaming",
     allow_rollback: bool = False,
+    lock_prefix: str = "",
+    pin_prefix: str = "",
+    catalog_uri: str | None = None,
 ) -> dict[str, Any]:
     """Publish an isolated stream generation inside ClickHouse (no-op if same session & snapshots unchanged)."""
     database = validate_identifier(database)
@@ -1743,6 +1871,7 @@ def publish_stream_generation_atomically(
         warehouse_prefix=warehouse_prefix,
         database=database,
         mode="stream",
+        lock_prefix=lock_prefix,
     ):
         prev = resolve_active_stream_generation(ch_client, database=database)
         same_session = prev is not None and str(prev.get("session_id") or "") == str(manifest["session_id"])
@@ -1758,9 +1887,11 @@ def publish_stream_generation_atomically(
                     prev["generation_id"],
                     pinned_snapshots,
                     stream=True,
+                    pin_prefix=pin_prefix,
                 ):
                     pin_sync_status = "synced"
-                    pins_uri = f"s3://{bucket}/{warehouse_prefix.strip('/')}/manifests/serving/stream_active_pins.json"
+                    base_pin = pin_prefix.strip("/") or f"{warehouse_prefix.strip('/')}/manifests/serving"
+                    pins_uri = f"s3://{bucket}/{base_pin}/stream_active_pins.json"
                 else:
                     try:
                         pin_res = reconcile_active_pins(
@@ -1772,6 +1903,7 @@ def publish_stream_generation_atomically(
                             retain_generations=retain_generations,
                             gc_grace_seconds=gc_grace_seconds,
                             stream=True,
+                            pin_prefix=pin_prefix,
                         )
                         pin_sync_status = "synced"
                         pins_uri = pin_res["pins_uri"]
@@ -1859,6 +1991,7 @@ def publish_stream_generation_atomically(
                         batch_rows=batch_rows,
                         cred_manager=cred_manager,
                         ice_namespace=resolved_ns,
+                        catalog_uri=catalog_uri,
                     )
             else:
                 for ice_name, _, _ in spec_pairs:
@@ -1965,6 +2098,7 @@ def publish_stream_generation_atomically(
             warehouse_prefix=warehouse_prefix,
             stream=True,
             generation_id=generation_id,
+            pin_prefix=pin_prefix,
         )
 
     load_bytes: int | None = None
@@ -2018,7 +2152,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="Load Iceberg Gold tables from S3 into ClickHouse serving layer atomically."
     )
     parser.add_argument("--bucket", required=True, help="S3 lakehouse bucket name")
-    parser.add_argument("--region", default="ap-southeast-2", help="AWS region")
+    parser.add_argument("--region", default="sg-sin-1", help="Object storage region")
     parser.add_argument("--ch-host", default=os.getenv("CH_HOST", "clickhouse"), help="ClickHouse hostname")
     parser.add_argument("--ch-port", type=int, default=int(os.getenv("CH_PORT", "8123")), help="ClickHouse HTTP port")
     parser.add_argument("--ch-user", default=os.getenv("CH_USER", "wiki_obs"), help="ClickHouse username")
@@ -2034,9 +2168,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--end-date", required=False, type=parse_utc_date, help="End UTC date inclusive (YYYY-MM-DD)")
     parser.add_argument(
         "--catalog-type",
-        choices=["hadoop", "glue"],
+        choices=["hadoop", "rest"],
         default="hadoop",
-        help="Iceberg catalog backend (hadoop for local/single-node, glue for distributed EMR)",
+        help="Iceberg catalog backend ('hadoop' or 'rest')",
+    )
+    parser.add_argument(
+        "--catalog-uri",
+        default=os.getenv("ICEBERG_CATALOG_URI", ""),
+        help="Iceberg REST catalog endpoint URI (required when --catalog-type=rest)",
     )
     parser.add_argument(
         "--warehouse-prefix",
@@ -2108,6 +2247,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="When combined with --reconcile-pins, reconcile stream_active_pins.json instead of batch pins",
     )
+    parser.add_argument(
+        "--lock-prefix",
+        default="",
+        help="Optional S3 prefix for publisher lock files (defaults to {warehouse_prefix}/locks)",
+    )
+    parser.add_argument(
+        "--pin-prefix",
+        default="",
+        help="Optional S3 prefix for active_pins.json / stream_active_pins.json (defaults to {warehouse_prefix}/manifests/serving)",
+    )
     return parser.parse_args(argv)
 
 
@@ -2142,7 +2291,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.retain_generations < 1 or args.gc_grace_seconds < 0:
             logger.error("--retain-generations must be >= 1 and --gc-grace-seconds >= 0")
             return 2
-        s3_client = boto3.client("s3", region_name=args.region, endpoint_url=resolve_s3_endpoint())
+        s3_client = boto3.client("s3", region_name=args.region, endpoint_url=resolve_s3_endpoint(args.region))
         ch_client = clickhouse_connect.get_client(**ch_kwargs)
         res = reconcile_active_pins(
             ch_client=ch_client,
@@ -2153,6 +2302,7 @@ def main(argv: list[str] | None = None) -> int:
             retain_generations=args.retain_generations,
             gc_grace_seconds=args.gc_grace_seconds,
             stream=args.stream_pins,
+            pin_prefix=args.pin_prefix,
         )
         logger.info(
             "RECONCILE PINS COMPLETE uri=%s retained=%d stream=%s",
@@ -2187,7 +2337,7 @@ def main(argv: list[str] | None = None) -> int:
         logger.error("--gc-grace-seconds must be >= 0")
         return 2
 
-    s3_client = boto3.client("s3", region_name=args.region, endpoint_url=resolve_s3_endpoint())
+    s3_client = boto3.client("s3", region_name=args.region, endpoint_url=resolve_s3_endpoint(args.region))
 
     manifest = None
     resolved_manifest_uri = args.manifest_uri
@@ -2202,7 +2352,7 @@ def main(argv: list[str] | None = None) -> int:
             logger.error("No committed Gold publication manifest found (--require-manifest set).")
             return 1
         if manifest is not None:
-            scheme = "s3" if args.catalog_type == "glue" else "s3a"
+            scheme = "s3a"
             expected_warehouse_root = f"{scheme}://{args.bucket}/{args.warehouse_prefix}"
             try:
                 validate_publication_manifest(
@@ -2257,6 +2407,9 @@ def main(argv: list[str] | None = None) -> int:
         retain_generations=args.retain_generations,
         gc_grace_seconds=args.gc_grace_seconds,
         allow_rollback=args.allow_rollback,
+        lock_prefix=args.lock_prefix,
+        pin_prefix=args.pin_prefix,
+        catalog_uri=args.catalog_uri or None,
     )
     counts = result["counts"]
     fence_log = f" fence_token={args.fence_token}" if args.fence_token is not None else ""
