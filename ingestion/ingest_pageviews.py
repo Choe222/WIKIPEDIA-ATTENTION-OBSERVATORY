@@ -13,14 +13,33 @@ import sys
 import tempfile
 import threading
 import time
-from datetime import datetime, timedelta, timezone
-from typing import Any, Iterator
+from datetime import datetime, timezone
+from typing import Any
 
 import boto3
-from botocore.exceptions import ClientError
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
+
+try:
+    from processing.common.s3a import (
+        build_s3_key,
+        is_s3_not_found_error,
+        is_s3_precondition_error,
+        resolve_s3_endpoint as _resolve_s3_endpoint,
+    )
+    from processing.common.time_utils import iter_hours, parse_utc_hour
+except ImportError:
+    _repo_root = str(Path(__file__).resolve().parents[1])
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
+    from processing.common.s3a import (
+        build_s3_key,
+        is_s3_not_found_error,
+        is_s3_precondition_error,
+        resolve_s3_endpoint as _resolve_s3_endpoint,
+    )
+    from processing.common.time_utils import iter_hours, parse_utc_hour
 
 WIKIMEDIA_BASE_URL = "https://dumps.wikimedia.org/other/pageviews"
 USER_AGENT = "wikipedia-attention-observation/0.2 (data-engineering-study; contact: local-dev)"
@@ -49,23 +68,6 @@ def build_wikimedia_url(ts: datetime) -> str:
     return f"{WIKIMEDIA_BASE_URL}/{year}/{year_month}/{filename}"
 
 
-def build_s3_key(ts: datetime, prefix: str = "raw/pageviews") -> str:
-    """Build a Hive-partitioned S3 object key for a UTC hour."""
-    filename = f"pageviews-{ts.strftime('%Y%m%d-%H')}0000.gz"
-    return (
-        f"{prefix}/year={ts.strftime('%Y')}/month={ts.strftime('%m')}"
-        f"/day={ts.strftime('%d')}/hour={ts.strftime('%H')}/{filename}"
-    )
-
-
-def iter_hours(start: datetime, end: datetime) -> Iterator[datetime]:
-    """Yield every UTC hour from start to end inclusive."""
-    current = start
-    while current <= end:
-        yield current
-        current += timedelta(hours=1)
-
-
 def create_http_session() -> requests.Session:
     """Create an HTTP session with retry backoff and Wikimedia-compliant User-Agent."""
     retry_strategy = Retry(
@@ -82,20 +84,12 @@ def create_http_session() -> requests.Session:
     return session
 
 
-def _resolve_s3_endpoint() -> str | None:
-    for var in ("S3_ENDPOINT", "AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL"):
-        val = os.environ.get(var, "").strip()
-        if val:
-            return val
-    return None
-
-
 def get_thread_clients(region: str) -> tuple[requests.Session, Any]:
     """Return thread-local HTTP session and S3 client for safe concurrent ingestion."""
     if not hasattr(_thread_local, "http_session"):
         _thread_local.http_session = create_http_session()
     if not hasattr(_thread_local, "s3_client"):
-        endpoint_url = _resolve_s3_endpoint()
+        endpoint_url = _resolve_s3_endpoint(region)
         _thread_local.s3_client = boto3.Session(region_name=region).client(
             "s3", endpoint_url=endpoint_url
         )
@@ -108,10 +102,8 @@ def inspect_existing_object(s3_client, bucket: str, key: str) -> dict[str, str] 
         resp = s3_client.head_object(Bucket=bucket, Key=key)
         raw_meta = resp.get("Metadata") or {}
         return {k.lower(): str(v) for k, v in raw_meta.items()}
-    except ClientError as exc:
-        status_code = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
-        err_code = str(exc.response.get("Error", {}).get("Code", ""))
-        if status_code == 404 or err_code in ("404", "NoSuchKey", "NotFound"):
+    except Exception as exc:
+        if is_s3_not_found_error(exc):
             return None
         raise
 
@@ -306,8 +298,8 @@ def ingest_hour(
                     ChecksumSHA256=base64.b64encode(source_hash.digest()).decode("ascii"),
                     IfNoneMatch="*",
                 )
-            except ClientError as exc:
-                if exc.response["Error"]["Code"] != "PreconditionFailed":
+            except Exception as exc:
+                if not is_s3_precondition_error(exc):
                     raise
                 prior = inspect_existing_object(s3_client, bucket, original_key)
                 if not prior or prior.get("original_sha256") != source_hash.hexdigest():
@@ -384,23 +376,12 @@ def write_manifest(
         logger.info("Wrote S3 ingestion manifest: s3://%s/%s", bucket, key)
 
 
-def parse_utc_hour(value: str) -> datetime:
-    """Parse an ISO hour string (YYYY-MM-DDTHH) into a timezone-aware UTC datetime."""
-    try:
-        dt = datetime.strptime(value, "%Y-%m-%dT%H")
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(
-            f"Invalid hour format '{value}'. Expected YYYY-MM-DDTHH (e.g. 2026-11-01T00)."
-        ) from exc
-    return dt.replace(tzinfo=timezone.utc)
-
-
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Stream and filter Wikimedia hourly pageview dumps into S3 raw layer."
     )
     parser.add_argument("--bucket", required=True, help="Target S3 lakehouse bucket name")
-    parser.add_argument("--region", default="ap-southeast-2", help="AWS region")
+    parser.add_argument("--region", default="sg-sin-1", help="Object storage region")
     parser.add_argument("--start", required=True, type=parse_utc_hour, help="Start UTC hour (YYYY-MM-DDTHH)")
     parser.add_argument("--end", required=True, type=parse_utc_hour, help="End UTC hour inclusive (YYYY-MM-DDTHH)")
     parser.add_argument(
