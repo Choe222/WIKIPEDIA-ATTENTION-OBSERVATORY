@@ -2,8 +2,7 @@
 """Distributed & local hourly production pipeline orchestrator (I1, I2, T4).
 
 Features:
-- Explicit execution backend separation (`emr_serverless` vs `local_spark`) with
-  fail-fast validation on EMR Serverless (never falls back to Spark local).
+- Local Spark jobs with the Hadoop catalog.
 - Distributed coordinator lease & monotonic fencing (`S3LeaseManager`) stored at
   `{warehouse_prefix}/locks/publisher.lock.json`.
 - Persistent file-locked `RecoveryJournal` (with optional S3 mirror) tracking
@@ -28,17 +27,18 @@ import sys
 import time
 import threading
 from typing import Any, Callable, Iterator
-import uuid
-
-try:
-    from scripts.cost_ledger import BudgetLedger, ARM_VCPU_USD, ARM_MEM_USD
-    from scripts.emr_artifacts import build_artifacts, artifact_root, upload_artifacts
-except ModuleNotFoundError:
-    from cost_ledger import BudgetLedger, ARM_VCPU_USD, ARM_MEM_USD
-    from emr_artifacts import build_artifacts, artifact_root, upload_artifacts
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_ICEBERG_JAR = "/usr/share/aws/iceberg/lib/iceberg-spark3-runtime.jar"
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from processing.common.s3a import (
+    is_s3_not_found_error as _is_not_found_error,
+    is_s3_precondition_error as _is_precondition_error,
+    resolve_s3_endpoint,
+)
+from processing.common.time_utils import parse_utc_hour as _common_parse_utc_hour
+
 DEFAULT_CATCHUP_HORIZON_HOURS = 48
 DEFAULT_LEASE_TTL_SECONDS = 1800
 VALID_JOURNAL_STATUSES = {
@@ -60,7 +60,7 @@ logger = logging.getLogger(__name__)
 
 
 class BackendConfigurationError(ValueError):
-    """Raised when required backend configuration (e.g., EMR APP_ID/Glue) is missing."""
+    """Raised when required backend configuration is missing."""
 
 
 class LeaseContentionError(RuntimeError):
@@ -88,83 +88,19 @@ def format_utc_iso(dt: datetime) -> str:
 
 
 def parse_utc_hour(value: str) -> datetime:
-    cleaned = value.strip()
-    if cleaned.endswith("Z"):
-        cleaned = cleaned[:-1]
-    for fmt in ("%Y-%m-%dT%H", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"):
-        try:
-            return datetime.strptime(cleaned, fmt).replace(tzinfo=timezone.utc)
-        except ValueError:
-            continue
-    raise argparse.ArgumentTypeError(
-        f"Invalid UTC hour '{value}'. Expected YYYY-MM-DDTHH (e.g. 2026-11-16T16)."
-    )
+    return _common_parse_utc_hour(value, allow_iso_suffix=True)
 
 
-def normalize_backend(value: str) -> str:
-    normalized = value.strip().lower().replace("-", "_")
-    if normalized not in {"emr_serverless", "local_spark"}:
-        raise BackendConfigurationError(
-            f"Unsupported execution backend '{value}'. Expected 'emr_serverless' or 'local_spark'."
-        )
-    return normalized
-
-
-def validate_backend_config(
-    execution_backend: str,
-    catalog_type: str,
-    app_id: str,
-    execution_role_arn: str,
-    dry_run: bool,
-) -> str:
-    """Validate backend configuration strictly. Never falls back from EMR to local Spark."""
-    backend = normalize_backend(execution_backend)
-    if backend == "emr_serverless" and not dry_run:
-        missing = []
-        if not app_id.strip():
-            missing.append("APP_ID (--app-id)")
-        if not execution_role_arn.strip():
-            missing.append("EXECUTION_ROLE_ARN (--execution-role-arn)")
-        if missing:
-            raise BackendConfigurationError(
-                f"EXECUTION_BACKEND=emr_serverless requires {', '.join(missing)} when DRY_RUN=false "
-                "(refusing to fall back to local Spark)."
-            )
-        if catalog_type != "glue":
-            raise BackendConfigurationError(
-                f"EXECUTION_BACKEND=emr_serverless requires CATALOG_TYPE=glue (got '{catalog_type}'); "
-                "refusing to fall back to local Spark."
-            )
-    return backend
-
-
-def _is_not_found_error(exc: Exception) -> bool:
-    resp = getattr(exc, "response", None)
-    if not isinstance(resp, dict):
-        return False
-    status = resp.get("ResponseMetadata", {}).get("HTTPStatusCode")
-    code = str(resp.get("Error", {}).get("Code", ""))
-    return status == 404 or code in {"404", "NoSuchKey", "NotFound"}
-
-
-def _is_precondition_error(exc: Exception) -> bool:
-    resp = getattr(exc, "response", None)
-    if not isinstance(resp, dict):
-        return False
-    status = resp.get("ResponseMetadata", {}).get("HTTPStatusCode")
-    code = str(resp.get("Error", {}).get("Code", ""))
-    return status in {409, 412} or code in {
-        "PreconditionFailed",
-        "ConditionalRequestConflict",
-        "412",
-        "409",
-    }
+def validate_backend_config(execution_backend: str, catalog_type: str) -> str:
+    if execution_backend.replace("-", "_") != "local_spark" or catalog_type != "hadoop":
+        raise BackendConfigurationError("Hourly processing requires local Spark and HadoopCatalog")
+    return "local_spark"
 
 
 def _default_boto_client(service: str, region: str):
     import boto3
 
-    return boto3.Session(region_name=region).client(service, region_name=region)
+    return boto3.client(service, region_name=region, endpoint_url=resolve_s3_endpoint(region))
 
 
 class S3LeaseManager:
@@ -179,7 +115,7 @@ class S3LeaseManager:
         self,
         s3_client,
         bucket: str,
-        warehouse_prefix: str = "iceberg-warehouse-glue",
+        warehouse_prefix: str = "iceberg-warehouse",
         lock_name: str = "publisher",
     ) -> None:
         self.s3_client = s3_client
@@ -368,6 +304,52 @@ class S3LeaseManager:
         self._etag = put_resp.get("ETag")
         self._lease = payload
         return dict(payload)
+
+
+class LeaseHeartbeat:
+    """Renew one acquired lease; foreground work must check failures before side effects."""
+
+    def __init__(self, manager, owner_id, fence_token, ttl_seconds, clock=utc_now):
+        self.manager = manager
+        self.clock = clock
+        self.owner_id = owner_id
+        self.fence_token = fence_token
+        self.ttl_seconds = ttl_seconds
+        self.interval = min(60.0, ttl_seconds / 3.0)
+        if self.interval <= 0:
+            raise ValueError("Lease TTL must be positive")
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._error = None
+        self._thread = threading.Thread(target=self._run, daemon=True, name="lease-heartbeat")
+
+    def check(self):
+        if self._error is not None:
+            raise LeaseLostError("Lease heartbeat failed; refusing further work") from self._error
+
+    def renew(self):
+        with self._lock:
+            self.check()
+            try:
+                self.manager.renew(owner_id=self.owner_id, fence_token=self.fence_token,
+                                   ttl_seconds=self.ttl_seconds, now=self.clock())
+            except Exception as exc:
+                self._error = exc
+                raise
+
+    def _run(self):
+        while not self._stop.wait(self.interval):
+            try:
+                self.renew()
+            except Exception:
+                return
+
+    def start(self):
+        self._thread.start()
+
+    def close(self):
+        self._stop.set()
+        self._thread.join()
 
 
 class RecoveryJournal:
@@ -564,147 +546,6 @@ def list_silver_covered_hours(
     return covered
 
 
-def upload_emr_jobs(
-    s3_client,
-    bucket: str,
-    repo_root: Path = REPO_ROOT,
-) -> list[str]:
-    root = upload_artifacts(s3_client, bucket, repo_root)
-    return [f"{root}/silver_pageviews.py", f"{root}/gold_attention_metrics.py"]
-
-
-def build_emr_spark_submit_driver(
-    script_s3: str,
-    entry_args: list[str],
-    executors: int = 3,
-    shuffle_partitions: int = 16,
-    iceberg_jar: str = DEFAULT_ICEBERG_JAR,
-) -> dict[str, Any]:
-    params = " ".join(
-        [
-            f"--conf spark.jars={iceberg_jar}",
-            f"--py-files {script_s3.rsplit('/', 1)[0]}/common.zip",
-            "--conf spark.driver.cores=4",
-            "--conf spark.driver.memory=12g",
-            "--conf spark.driver.memoryOverhead=4g",
-            "--conf spark.executor.cores=4",
-            "--conf spark.executor.memory=12g",
-            "--conf spark.executor.memoryOverhead=4g",
-            f"--conf spark.executor.instances={executors}",
-            "--conf spark.dynamicAllocation.enabled=false",
-            f"--conf spark.sql.shuffle.partitions={shuffle_partitions}",
-        ]
-    )
-    return {
-        "sparkSubmit": {
-            "entryPoint": script_s3,
-            "entryPointArguments": entry_args,
-            "sparkSubmitParameters": params,
-        }
-    }
-
-
-class LeaseHeartbeat:
-    """Renew one acquired lease; foreground work must check failures before side effects."""
-
-    def __init__(self, manager, owner_id, fence_token, ttl_seconds, clock=utc_now):
-        self.manager = manager
-        self.clock = clock
-        self.owner_id = owner_id
-        self.fence_token = fence_token
-        self.ttl_seconds = ttl_seconds
-        self.interval = min(60.0, ttl_seconds / 3.0)
-        if self.interval <= 0:
-            raise ValueError("Lease TTL must be positive")
-        self._stop = threading.Event()
-        self._lock = threading.Lock()
-        self._error = None
-        self._thread = threading.Thread(target=self._run, daemon=True, name="lease-heartbeat")
-
-    def check(self):
-        if self._error is not None:
-            raise LeaseLostError("Lease heartbeat failed; refusing further work") from self._error
-
-    def renew(self):
-        with self._lock:
-            self.check()
-            try:
-                self.manager.renew(owner_id=self.owner_id, fence_token=self.fence_token,
-                                   ttl_seconds=self.ttl_seconds, now=self.clock())
-            except Exception as exc:
-                self._error = exc
-                raise
-
-    def _run(self):
-        while not self._stop.wait(self.interval):
-            try:
-                self.renew()
-            except Exception:
-                return
-
-    def start(self):
-        self._thread.start()
-
-    def close(self):
-        self._stop.set()
-        self._thread.join()
-
-
-def submit_and_poll_emr_job(
-    emr_client,
-    app_id: str,
-    execution_role_arn: str,
-    job_name: str,
-    script_s3: str,
-    entry_args: list[str],
-    timeout_minutes: int = 20,
-    executors: int = 3,
-    shuffle_partitions: int = 16,
-    poll_interval_seconds: float = 10.0,
-    check_lease: Callable[[], None] | None = None,
-) -> str:
-    driver = build_emr_spark_submit_driver(
-        script_s3=script_s3,
-        entry_args=entry_args,
-        executors=executors,
-        shuffle_partitions=shuffle_partitions,
-    )
-    if check_lease:
-        check_lease()
-    ledger = BudgetLedger()
-    scope = "daily:" + utc_now().strftime("%Y-%m-%d")
-    cap = (executors + 1) * (4 * ARM_VCPU_USD + 16 * ARM_MEM_USD) * timeout_minutes / 60
-    token = ledger.reserve_submission(
-        [scope],
-        dict(applicationId=app_id, executionRoleArn=execution_role_arn, name=job_name,
-             executionTimeoutMinutes=timeout_minutes, jobDriver=driver),
-        cap, float(os.getenv("MAX_COMPUTE_USD", "25")),
-    )
-    job_run_id = ledger.submit_reserved(token, emr_client)
-    logger.info("Submitted EMR Serverless %s -> job_run_id=%s", job_name, job_run_id)
-    try:
-        while True:
-            if check_lease:
-                check_lease()
-            get_resp = emr_client.get_job_run(applicationId=app_id, jobRunId=job_run_id)
-            job_run = get_resp.get("jobRun", {})
-            state = str(job_run.get("state", "UNKNOWN")).upper()
-            if state in {"SUCCESS", "FAILED", "CANCELLED"}:
-                ledger.record_completion(
-                    scope=scope, job_run_id=job_run_id, state=state,
-                    elapsed_sec=0, total_util=job_run.get("totalResourceUtilization"),
-                    billed_util=job_run.get("billedResourceUtilization"),
-                )
-                if state == "SUCCESS":
-                    return job_run_id
-                raise StageExecutionError(job_name, f"EMR job {job_run_id}: {state}: {job_run.get('stateDetails', '')}")
-            time.sleep(poll_interval_seconds)
-    except BaseException:
-        # Keep the reservation until remote termination and usage have been confirmed.
-        emr_client.cancel_job_run(applicationId=app_id, jobRunId=job_run_id)
-        raise
-
-
 def _run_subprocess(cmd: list[str], stage: str) -> str:
     logger.info("Running stage=%s: %s", stage, " ".join(cmd))
     res = subprocess.run(cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, check=False)
@@ -778,21 +619,14 @@ def orchestrate(
     run_id: str,
     out_dir: str | Path,
     journal_path: str | Path,
-    app_id: str = "",
-    execution_role_arn: str = "",
     dry_run: bool = False,
-    skip_job_upload: bool = False,
     use_s3_lease: bool = True,
     lease_ttl_seconds: int = DEFAULT_LEASE_TTL_SECONDS,
     catchup_horizon_hours: int = DEFAULT_CATCHUP_HORIZON_HOURS,
     probe_s3_gaps: bool = False,
     resume: bool = False,
     cutoff_hour: str = "",
-    emr_executors: int = 3,
-    emr_shuffle_partitions: int = 16,
-    poll_interval_seconds: float = 10.0,
     s3_client=None,
-    emr_client=None,
     command_runner: Callable[[list[str], str], str] | None = None,
     now: datetime | None = None,
 ) -> tuple[int, dict[str, Any]]:
@@ -803,13 +637,7 @@ def orchestrate(
     target_date = target_hour.split("T", 1)[0]
     summary_path = Path(out_dir) / "run_summary.json"
 
-    backend = validate_backend_config(
-        execution_backend=execution_backend,
-        catalog_type=catalog_type,
-        app_id=app_id,
-        execution_role_arn=execution_role_arn,
-        dry_run=dry_run,
-    )
+    backend = validate_backend_config(execution_backend, catalog_type)
 
     manifest_uri = f"s3://{bucket}/{warehouse_prefix.strip('/')}/manifests/gold/{run_id}.json"
     summary: dict[str, Any] = {
@@ -855,7 +683,6 @@ def orchestrate(
         return 0, summary
 
     s3 = s3_client or _default_boto_client("s3", region)
-    emr = emr_client or (_default_boto_client("emr-serverless", region) if backend == "emr_serverless" else None)
 
     journal = RecoveryJournal(
         journal_path,
@@ -907,7 +734,6 @@ def orchestrate(
             _write_run_summary(summary_path, summary)
             return 10, summary
 
-    job_root = artifact_root(bucket, build_artifacts(REPO_ROOT)[0])
     heartbeat = None
     if lease_mgr is not None and fence_token is not None:
         lease_clock_start = time.monotonic()
@@ -946,50 +772,21 @@ def orchestrate(
 
         # 2. Silver atomic hourly replacement
         if "silver" not in completed_stages:
-            if backend == "emr_serverless":
-                if not skip_job_upload:
-                    upload_emr_jobs(s3, bucket)
-                silver_ids: list[str] = []
-                for idx, (c_start, c_end) in enumerate(_group_contiguous_hours(catchup_hours)):
-                    silver_args = [
-                        "--bucket", bucket,
-                        "--region", region,
-                        "--catalog-type", "glue",
-                        "--warehouse-prefix", warehouse_prefix,
-                        "--start", c_start,
-                        "--end", c_end,
-                        "--allow-partial",
-                    ]
-                    j_id = submit_and_poll_emr_job(
-                        emr_client=emr,
-                        app_id=app_id,
-                        execution_role_arn=execution_role_arn,
-                        job_name=f"hourly-silver-{run_id}-{idx}",
-                        script_s3=f"{job_root}/silver_pageviews.py",
-                        entry_args=silver_args,
-                        executors=emr_executors,
-                        shuffle_partitions=emr_shuffle_partitions,
-                        poll_interval_seconds=poll_interval_seconds,
-                        check_lease=heartbeat.check if heartbeat else None,
-                    )
-                    silver_ids.append(j_id)
-                summary["silver_job_run_id"] = silver_ids[-1] if silver_ids else None
-            else:
-                for c_start, c_end in _group_contiguous_hours(catchup_hours):
-                    runner(
-                        [
-                            "make",
-                            "spark-silver",
-                            f"BUCKET={bucket}",
-                            f"AWS_REGION={region}",
-                            f"CATALOG_TYPE={catalog_type}",
-                            f"WAREHOUSE_PREFIX={warehouse_prefix}",
-                            f"START={c_start}",
-                            f"END={c_end}",
-                            "EXTRA_ARGS=--allow-partial",
-                        ],
-                        "silver",
-                    )
+            for c_start, c_end in _group_contiguous_hours(catchup_hours):
+                runner(
+                    [
+                        "make",
+                        "spark-silver",
+                        f"BUCKET={bucket}",
+                        f"AWS_REGION={region}",
+                        f"CATALOG_TYPE={catalog_type}",
+                        f"WAREHOUSE_PREFIX={warehouse_prefix}",
+                        f"START={c_start}",
+                        f"END={c_end}",
+                        "EXTRA_ARGS=--allow-partial",
+                    ],
+                    "silver",
+                )
             for hr in catchup_hours:
                 journal.record_hour(hr, "silver_done", run_id=run_id)
             journal.update_run_state(
@@ -1012,44 +809,20 @@ def orchestrate(
             if cutoff_hour:
                 gold_extra.extend(["--cutoff-hour", cutoff_hour])
 
-            if backend == "emr_serverless":
-                gold_args = [
-                    "--bucket", bucket,
-                    "--region", region,
-                    "--catalog-type", "glue",
-                    "--warehouse-prefix", warehouse_prefix,
-                    "--start-date", g_start,
-                    "--end-date", g_end,
-                    *gold_extra,
-                ]
-                gold_job_id = submit_and_poll_emr_job(
-                    emr_client=emr,
-                    app_id=app_id,
-                    execution_role_arn=execution_role_arn,
-                    job_name=f"hourly-gold-{run_id}",
-                    script_s3=f"{job_root}/gold_attention_metrics.py",
-                    entry_args=gold_args,
-                    executors=emr_executors,
-                    shuffle_partitions=emr_shuffle_partitions,
-                    poll_interval_seconds=poll_interval_seconds,
-                    check_lease=heartbeat.check if heartbeat else None,
-                )
-                summary["gold_job_run_id"] = gold_job_id
-            else:
-                runner(
-                    [
-                        "make",
-                        "spark-gold",
-                        f"BUCKET={bucket}",
-                        f"AWS_REGION={region}",
-                        f"CATALOG_TYPE={catalog_type}",
-                        f"WAREHOUSE_PREFIX={warehouse_prefix}",
-                        f"START_DATE={g_start}",
-                        f"END_DATE={g_end}",
-                        f"EXTRA_ARGS={' '.join(gold_extra)}",
-                    ],
-                    "gold",
-                )
+            runner(
+                [
+                    "make",
+                    "spark-gold",
+                    f"BUCKET={bucket}",
+                    f"AWS_REGION={region}",
+                    f"CATALOG_TYPE={catalog_type}",
+                    f"WAREHOUSE_PREFIX={warehouse_prefix}",
+                    f"START_DATE={g_start}",
+                    f"END_DATE={g_end}",
+                    f"EXTRA_ARGS={' '.join(gold_extra)}",
+                ],
+                "gold",
+            )
             for hr in catchup_hours:
                 journal.record_hour(hr, "gold_done", run_id=run_id, manifest_uri=manifest_uri)
             journal.update_run_state(
@@ -1153,18 +926,18 @@ def orchestrate(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Hourly Wikipedia Attention Observatory orchestrator.")
     parser.add_argument("--bucket", default=os.getenv("BUCKET", ""), help="S3 lakehouse bucket")
-    parser.add_argument("--region", default=os.getenv("AWS_REGION", "ap-southeast-2"), help="AWS region")
+    parser.add_argument("--region", default=os.getenv("AWS_REGION", "sg-sin-1"), help="Object storage region")
     parser.add_argument(
         "--backend",
         "--execution-backend",
         dest="execution_backend",
         default=os.getenv("EXECUTION_BACKEND", "local_spark"),
-        help="Execution backend: emr_serverless | local_spark",
+        help="Execution backend: local_spark",
     )
     parser.add_argument(
         "--catalog-type",
         default=os.getenv("CATALOG_TYPE", "hadoop"),
-        choices=["hadoop", "glue"],
+        choices=["hadoop"],
         help="Iceberg catalog type",
     )
     parser.add_argument(
@@ -1184,23 +957,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=os.getenv("JOURNAL_PATH", "results/hourly_journal.json"),
         help="Local recovery journal JSON path",
     )
-    parser.add_argument("--app-id", default=os.getenv("APP_ID", ""), help="EMR Serverless application ID")
-    parser.add_argument(
-        "--execution-role-arn",
-        default=os.getenv("EXECUTION_ROLE_ARN", ""),
-        help="EMR Serverless execution IAM role ARN",
-    )
-    parser.add_argument("--dry-run", action="store_true", help="Plan without mutating AWS/ClickHouse")
-    parser.add_argument("--skip-job-upload", action="store_true", help="Skip uploading Spark jobs to s3://bucket/jobs/")
+    parser.add_argument("--dry-run", action="store_true", help="Plan without mutating storage or ClickHouse")
     parser.add_argument("--no-s3-lease", action="store_true", help="Disable distributed S3 publisher lease")
     parser.add_argument("--lease-ttl-seconds", type=int, default=DEFAULT_LEASE_TTL_SECONDS)
     parser.add_argument("--catchup-horizon-hours", type=int, default=DEFAULT_CATCHUP_HORIZON_HOURS)
     parser.add_argument("--probe-s3-gaps", action="store_true", help="Scan Silver coverage markers for missed hours")
     parser.add_argument("--resume", action="store_true", help="Resume an existing run_id idempotently")
     parser.add_argument("--cutoff-hour", default="", help="Optional explicit UTC cutoff hour")
-    parser.add_argument("--emr-executors", type=int, default=3)
-    parser.add_argument("--emr-shuffle-partitions", type=int, default=16)
-    parser.add_argument("--poll-interval-seconds", type=float, default=10.0)
     return parser
 
 
@@ -1228,19 +991,13 @@ def main(argv: list[str] | None = None) -> int:
             run_id=run_id,
             out_dir=out_dir,
             journal_path=args.journal_path,
-            app_id=args.app_id,
-            execution_role_arn=args.execution_role_arn,
             dry_run=dry_run,
-            skip_job_upload=args.skip_job_upload,
             use_s3_lease=not args.no_s3_lease,
             lease_ttl_seconds=args.lease_ttl_seconds,
             catchup_horizon_hours=args.catchup_horizon_hours,
             probe_s3_gaps=args.probe_s3_gaps,
             resume=args.resume,
             cutoff_hour=args.cutoff_hour,
-            emr_executors=args.emr_executors,
-            emr_shuffle_partitions=args.emr_shuffle_partitions,
-            poll_interval_seconds=args.poll_interval_seconds,
         )
         return exit_code
     except BackendConfigurationError as exc:

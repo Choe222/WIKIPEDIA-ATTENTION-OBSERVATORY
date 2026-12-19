@@ -2,7 +2,6 @@
 set -euo pipefail
 
 # Stateful hourly production pipeline runner with local flock guard,
-# explicit EXECUTION_BACKEND separation (emr_serverless | local_spark),
 # distributed S3 lease fencing, recovery journal, and structured run_summary.json.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -15,7 +14,27 @@ else
 fi
 
 : "${BUCKET:?ERROR: BUCKET is required (set in .env or environment)}"
-AWS_REGION="${AWS_REGION:-ap-southeast-2}"
+AWS_REGION="${AWS_REGION:-sg-sin-1}"
+if [[ -n "${S3_ENV_FILE:-}" ]] && [[ -f "${S3_ENV_FILE}" ]]; then
+    while IFS='=' read -r k v; do
+        k="${k//[[:space:]]/}"
+        [[ -z "${k}" || "${k}" == \#* ]] && continue
+        case "${k}" in
+            AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|AWS_REGION|S3_ENDPOINT|AWS_ENDPOINT_URL|AWS_ENDPOINT_URL_S3|S3_PATH_STYLE_ACCESS|S3_CONNECTION_SSL_ENABLED)
+                if [[ -z "${!k:-}" ]]; then
+                    v="${v%\"}"
+                    v="${v#\"}"
+                    v="${v%\'}"
+                    v="${v#\'}"
+                    export "${k}=${v}"
+                fi
+                ;;
+        esac
+    done < "${S3_ENV_FILE}"
+fi
+S3_ENDPOINT="${S3_ENDPOINT:-${AWS_ENDPOINT_URL_S3:-${AWS_ENDPOINT_URL:-https://${AWS_REGION}.linodeobjects.com}}}"
+export S3_ENDPOINT AWS_REGION
+[[ -n "${S3_ENV_FILE:-}" ]] && export S3_ENV_FILE
 EXECUTION_BACKEND="${EXECUTION_BACKEND:-local_spark}"
 CATALOG_TYPE="${CATALOG_TYPE:-hadoop}"
 WAREHOUSE_PREFIX="${WAREHOUSE_PREFIX:-iceberg-warehouse}"
@@ -27,12 +46,9 @@ OUT_DIR="${OUT_DIR:-results/hourly-runs/${RUN_ID}}"
 JOURNAL_PATH="${JOURNAL_PATH:-results/hourly_journal.json}"
 ALERT_WEBHOOK_URL="${ALERT_WEBHOOK_URL:-}"
 DRY_RUN="${DRY_RUN:-false}"
-APP_ID="${APP_ID:-}"
-EXECUTION_ROLE_ARN="${EXECUTION_ROLE_ARN:-}"
 CATCHUP_HORIZON_HOURS="${CATCHUP_HORIZON_HOURS:-48}"
 PROBE_S3_GAPS="${PROBE_S3_GAPS:-false}"
 RESUME="${RESUME:-false}"
-SKIP_JOB_UPLOAD="${SKIP_JOB_UPLOAD:-false}"
 NO_S3_LEASE="${NO_S3_LEASE:-false}"
 
 mkdir -p "${OUT_DIR}"
@@ -82,24 +98,8 @@ print(json.dumps(payload))
   "${WAREHOUSE_PREFIX}" "${STARTED_ISO}" "${elapsed_sec}" "${status}" "${failed_stage}" "${SUMMARY_JSON}"
 }
 
-# Fail fast on invalid EMR Serverless production config — NEVER fall back to local Spark
-if [[ "${EXECUTION_BACKEND}" == "emr_serverless" || "${EXECUTION_BACKEND}" == "emr-serverless" ]]; then
-    if [[ "${DRY_RUN}" != "true" ]]; then
-        if [[ -z "${APP_ID}" || -z "${EXECUTION_ROLE_ARN}" ]]; then
-            echo "ERROR: EXECUTION_BACKEND=emr_serverless requires APP_ID and EXECUTION_ROLE_ARN when DRY_RUN=false (never falling back to local)" >&2
-            send_alert "config" "Missing APP_ID or EXECUTION_ROLE_ARN for emr_serverless"
-            write_summary "FAILED" "config"
-            exit 2
-        fi
-        if [[ "${CATALOG_TYPE}" != "glue" ]]; then
-            echo "ERROR: EXECUTION_BACKEND=emr_serverless requires CATALOG_TYPE=glue (got ${CATALOG_TYPE})" >&2
-            send_alert "config" "Invalid CATALOG_TYPE=${CATALOG_TYPE} for emr_serverless"
-            write_summary "FAILED" "config"
-            exit 2
-        fi
-    fi
-elif [[ "${EXECUTION_BACKEND}" != "local_spark" && "${EXECUTION_BACKEND}" != "local-spark" ]]; then
-    echo "ERROR: Unsupported EXECUTION_BACKEND=${EXECUTION_BACKEND} (expected emr_serverless or local_spark)" >&2
+if [[ "${EXECUTION_BACKEND}" != "local_spark" && "${EXECUTION_BACKEND}" != "local-spark" ]]; then
+    echo "ERROR: Unsupported EXECUTION_BACKEND=${EXECUTION_BACKEND} (expected local_spark)" >&2
     write_summary "FAILED" "config"
     exit 2
 fi
@@ -125,12 +125,9 @@ ORCH_ARGS=(
     --catchup-horizon-hours "${CATCHUP_HORIZON_HOURS}"
 )
 
-[[ -n "${APP_ID}" ]] && ORCH_ARGS+=(--app-id "${APP_ID}")
-[[ -n "${EXECUTION_ROLE_ARN}" ]] && ORCH_ARGS+=(--execution-role-arn "${EXECUTION_ROLE_ARN}")
 [[ "${DRY_RUN}" == "true" ]] && ORCH_ARGS+=(--dry-run)
 [[ "${PROBE_S3_GAPS}" == "true" ]] && ORCH_ARGS+=(--probe-s3-gaps)
 [[ "${RESUME}" == "true" ]] && ORCH_ARGS+=(--resume)
-[[ "${SKIP_JOB_UPLOAD}" == "true" ]] && ORCH_ARGS+=(--skip-job-upload)
 [[ "${NO_S3_LEASE}" == "true" ]] && ORCH_ARGS+=(--no-s3-lease)
 
 set +e

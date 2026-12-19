@@ -11,7 +11,6 @@ from pathlib import Path
 import secrets
 import socket
 import subprocess
-import sys
 import time
 from typing import Any
 import urllib.error

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cloud-first distributed acceptance runner for Project 5 (AWS EC2 4-node k3s cluster).
+# Cloud-first distributed acceptance runner for Project 5 (Linode 4-node k3s cluster).
 # Runs into isolated iceberg-warehouse-k3s-v2 / iceberg-warehouse-k3s-v2-stream prefixes
 # so legacy iceberg-warehouse-k3s stays completely intact.
 set -euo pipefail
@@ -14,7 +14,7 @@ if [[ -x "${REPO_ROOT}/.venv/bin/python" ]]; then
 fi
 
 : "${BUCKET:?ERROR: BUCKET is required}"
-AWS_REGION="${AWS_REGION:-ap-southeast-2}"
+AWS_REGION="${AWS_REGION:-sg-sin-1}"
 RUN_ID="${RUN_ID:-k3s-final-$(date -u +%Y%m%dT%H%M%SZ)}"
 WAREHOUSE_PREFIX="${WAREHOUSE_PREFIX:-iceberg-warehouse-k3s-v2}"
 STREAM_WAREHOUSE_PREFIX="${STREAM_WAREHOUSE_PREFIX:-iceberg-warehouse-k3s-v2-stream}"
@@ -32,14 +32,24 @@ GOLD_EXEC_CORES="${GOLD_EXEC_CORES:-4}"
 SPARK_EXEC_CORES="${SPARK_EXEC_CORES:-4}"
 STREAM_EXEC_MEM="${STREAM_EXEC_MEM:-6g}"
 GOLD_SHUFFLE_PARTITIONS="${GOLD_SHUFFLE_PARTITIONS:-128}"
-SSH_CLUSTER_KEY="${SSH_CLUSTER_KEY:-/home/ubuntu/.ssh/cluster.pem}"
-SSH_USER="${SSH_USER:-ubuntu}"
-S3_ENDPOINT="${S3_ENDPOINT:-${AWS_ENDPOINT_URL:-}}"
+SSH_CLUSTER_KEY="${SSH_CLUSTER_KEY:-$HOME/.ssh/wiki_obs_linode_ed25519}"
+SSH_USER="${SSH_USER:-root}"
+S3_ENDPOINT="${S3_ENDPOINT:-${AWS_ENDPOINT_URL_S3:-${AWS_ENDPOINT_URL:-}}}"
 S3_ENV_FILE="${S3_ENV_FILE:-}"
 DOCKER_ENV_ARGS=()
 if [[ -n "${S3_ENV_FILE}" ]] && [[ -f "${S3_ENV_FILE}" ]]; then
     DOCKER_ENV_ARGS=(--env-file "${S3_ENV_FILE}")
+    if [[ -z "${S3_ENDPOINT}" ]]; then
+        S3_ENDPOINT=$(awk -F= '/^(S3_ENDPOINT|AWS_ENDPOINT_URL_S3|AWS_ENDPOINT_URL)=/{val=substr($0,index($0,"=")+1); gsub(/^[[:space:]"\x27]+|[[:space:]"\x27]+$/, "", val); if (val != "") {print val; exit}}' "${S3_ENV_FILE}")
+    fi
+else
+    DOCKER_ENV_ARGS=(-e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY)
 fi
+S3_ENDPOINT="${S3_ENDPOINT:-https://${AWS_REGION}.linodeobjects.com}"
+if [[ ${#DOCKER_ENV_ARGS[@]} -gt 0 ]] && [[ -z "${S3_ENV_FILE}" ]]; then
+    DOCKER_ENV_ARGS+=(-e "S3_ENDPOINT=${S3_ENDPOINT}" -e "AWS_ENDPOINT_URL_S3=${S3_ENDPOINT}")
+fi
+export S3_ENDPOINT
 
 OUT_DIR="${OUT_DIR:-${REPO_ROOT}/results/${RUN_ID}}"
 EVENT_LOG_DIR="${OUT_DIR}/spark-event-logs"
@@ -56,20 +66,6 @@ REPLAY_IMG="wiki-obs-replay:0.1"
 SPARK_MASTER_URL="spark://${CONTROL_PRIVATE_IP}:7077"
 S3A_WAREHOUSE="s3a://${BUCKET}/${WAREHOUSE_PREFIX}"
 
-aws_s3_sync() {
-    local src="$1" dst="$2"
-    local abs_src
-    abs_src="$(cd "${src}" && pwd)"
-    local ep_args=()
-    if [[ -n "${S3_ENDPOINT}" ]]; then
-        ep_args=(--endpoint-url "${S3_ENDPOINT}")
-    fi
-    docker run --rm "${DOCKER_ENV_ARGS[@]}" -u "$(id -u):$(id -g)" -e HOME=/tmp \
-        -v "${abs_src}:/sync_dir:ro" \
-        docker.io/amazon/aws-cli:2.43.2 \
-        "${ep_args[@]}" s3 sync /sync_dir "${dst}" --region "${AWS_REGION}"
-}
-
 STREAM_PID=""
 cleanup_on_exit() {
     local exit_code=$?
@@ -79,7 +75,6 @@ cleanup_on_exit() {
         kill -TERM "${STREAM_PID}" >/dev/null 2>&1 || true
     fi
     docker ps -q --filter "label=wiki-obs.run_id=${RUN_ID}" --filter "name=wiki-obs-stream-" | xargs -r docker rm -f >/dev/null 2>&1 || true
-    aws_s3_sync "${OUT_DIR}" "s3://${BUCKET}/experiments/${RUN_ID}/" || true
     return "${exit_code}"
 }
 trap cleanup_on_exit EXIT
@@ -174,7 +169,7 @@ phase_build() {
     build_gid=$(id -g)
     [[ "${build_uid}" -eq 0 ]] && build_uid=1000
     [[ "${build_gid}" -eq 0 ]] && build_gid=1000
-    docker build -f ./ingestion/Dockerfile -t "${INGEST_IMG}" ./ingestion
+    docker build -f ./ingestion/Dockerfile -t "${INGEST_IMG}" .
     docker build --build-arg UID="${build_uid}" --build-arg GID="${build_gid}" -f ./processing/spark/Dockerfile -t "${SPARK_IMG}" .
     docker build -f ./serving/Dockerfile -t "${SERVING_IMG}" .
     docker build -f ./streaming/Dockerfile -t "${REPLAY_IMG}" .
@@ -287,6 +282,8 @@ PY
                     local remote_env=""
                     if [[ -n "${S3_ENV_FILE}" ]] && [[ -f "${S3_ENV_FILE}" ]]; then
                         remote_env="--env-file ${S3_ENV_FILE}"
+                    else
+                        remote_env="-e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e S3_ENDPOINT=${S3_ENDPOINT} -e AWS_ENDPOINT_URL_S3=${S3_ENDPOINT}"
                     fi
                     ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i "${SSH_CLUSTER_KEY}" "${SSH_USER}@${node_ip}" \
                         "mkdir -p '${remote_dir}' && chmod 0777 '${remote_dir}' && docker run --rm --network host ${remote_env} -e HOME=/tmp -v '${remote_dir}:${remote_dir}' '${INGEST_IMG}' --bucket '${BUCKET}' --region '${AWS_REGION}' --start '${c_start}' --end '${c_end}' --domains en,en.m,vi,vi.m --workers 2 --sleep-seconds 0.3 --backfill-originals --run-id '${RUN_ID}-ingest-${c_idx}' --manifest-out '${remote_dir}/ingest_${c_idx}.json'"
@@ -937,6 +934,7 @@ PY
         --ch-host 127.0.0.1 --ch-port 8123 --database wiki_obs --ch-user wiki_obs \
         --verify-active-generation
     echo "PHASE F COMPLETED; dashboard live on :8501 for Playwright capture."
+    echo "Collect logs and artifacts from ${OUT_DIR} (results/${RUN_ID}/) off the controller before cluster teardown."
 }
 
 case "${PHASE}" in

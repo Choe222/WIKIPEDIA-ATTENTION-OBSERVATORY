@@ -15,97 +15,38 @@ WORKERS            ?= 4
 
 INGEST_IMG       := wiki-obs-ingest:0.1
 BUCKET           ?=
-AWS_REGION       ?= ap-southeast-2
+AWS_REGION       ?= sg-sin-1
 DOMAINS          ?= en,en.m,vi,vi.m
 CATALOG_TYPE     ?= hadoop
 WAREHOUSE_PREFIX ?= iceberg-warehouse
 
 CONTAINER_RT ?= docker
 PYTHON_BIN   ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
-AWS_CLI_VER  := 2.43.2
-TF_VER       := 1.17.3
-
-AWS_IMG      := docker.io/amazon/aws-cli:$(AWS_CLI_VER)
-TF_IMG       := docker.io/hashicorp/terraform:$(TF_VER)
-
-AWS_DIR      := $(HOME)/.aws
-AWS_PROFILE  ?= wiki-obs
-STACK        ?= bootstrap
 USER_FLAGS            := -u $(shell id -u):$(shell id -g) -e HOME=/tmp
-AWS_MOUNT_FLAGS       := $(if $(wildcard $(AWS_DIR)),-v $(AWS_DIR):/tmp/.aws:ro -e AWS_PROFILE=$(AWS_PROFILE) -e AWS_SDK_LOAD_CONFIG=1,)
-SPARK_AWS_MOUNT_FLAGS := $(if $(wildcard $(AWS_DIR)),-v $(AWS_DIR):/home/appuser/.aws:ro -e AWS_PROFILE=$(AWS_PROFILE) -e AWS_SDK_LOAD_CONFIG=1,)
-BACKEND_CFG           := $(if $(wildcard infra/$(STACK)/backend.hcl),-backend-config=backend.hcl,)
+STORAGE_ENV = $(if $(S3_ENV_FILE),--env-file "$(S3_ENV_FILE)",-e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY)$(if $(S3_ENDPOINT), -e S3_ENDPOINT="$(S3_ENDPOINT)" -e AWS_ENDPOINT_URL_S3="$(S3_ENDPOINT)")
 
-TF_RUN = $(CONTAINER_RT) run --rm -it $(USER_FLAGS) \
-	-v $(AWS_DIR):/tmp/.aws:ro \
-	-v $(CURDIR)/infra/$(STACK):/workspace \
-	-w /workspace \
-	-e AWS_PROFILE=$(AWS_PROFILE) \
-	-e AWS_SDK_LOAD_CONFIG=1 \
-	$(TF_IMG)
+# Bare make should be useful even without credentials or Docker.
+.DEFAULT_GOAL := help
 
-.PHONY: aws-configure aws-whoami aws-s3-ls aws-audit \
-        tf-init tf-fmt tf-validate tf-plan tf-apply tf-destroy ingest-build ingest-run \
-        spark-build spark-silver spark-gold spark-maintenance spark-bench-layout spark-verify-stream \
-        stream-up stream-down stream-reset replay-build replay-run spark-stream \
-        serving-build serving-up serving-down serving-reset serving-load serving-bench serving-ui \
-        hourly-emr hourly-local ch-migrate pull-results test test-local test-local-build \
-        cloud-preflight stream-emr-start stream-emr-status stream-emr-stop experiment-plan
+.PHONY: help test-host ingest-build ingest-run spark-build spark-silver spark-gold spark-maintenance stream-up stream-down stream-reset replay-build replay-run spark-stream serving-build serving-up serving-down serving-reset serving-load serving-bench serving-ui spark-bench-layout spark-verify-stream hourly-local ch-migrate test test-local-build test-local serving-queries serving-sensitivity
+help:
+	@printf '%s\n' 'make test-host    Run offline tests (see README for dependencies)' \
+	  'make test-local   Run Docker integration tests' \
+	  'Local demo        docs/acceptance/reproduce/README.md' \
+	  'Cloud setup       docs/setup-and-operations.md'
 
-aws-configure:
-	mkdir -p $(AWS_DIR) && chmod 700 $(AWS_DIR)
-	$(CONTAINER_RT) run --rm -it $(USER_FLAGS) \
-		-v $(AWS_DIR):/tmp/.aws \
-		$(AWS_IMG) configure --profile $(AWS_PROFILE)
-	chmod 600 $(AWS_DIR)/credentials $(AWS_DIR)/config
-
-aws-whoami:
-	$(CONTAINER_RT) run --rm $(USER_FLAGS) \
-		-v $(AWS_DIR):/tmp/.aws:ro \
-		$(AWS_IMG) sts get-caller-identity --profile $(AWS_PROFILE)
-
-aws-s3-ls:
-	$(CONTAINER_RT) run --rm $(USER_FLAGS) \
-		-v $(AWS_DIR):/tmp/.aws:ro \
-		$(AWS_IMG) s3 ls --profile $(AWS_PROFILE)
-
-aws-audit:
-	$(CONTAINER_RT) run --rm $(USER_FLAGS) \
-		-v $(AWS_DIR):/tmp/.aws:ro \
-		$(AWS_IMG) ec2 describe-instances --region $(AWS_REGION) --profile $(AWS_PROFILE) \
-		--filters Name=instance-state-name,Values=pending,running,stopping,stopped \
-		--query 'Reservations[].Instances[].[InstanceId,InstanceType,State.Name,Tags[?Key==`Project`].Value|[0]]' --output table
-	$(CONTAINER_RT) run --rm $(USER_FLAGS) \
-		-v $(AWS_DIR):/tmp/.aws:ro \
-		$(AWS_IMG) ec2 describe-volumes --region $(AWS_REGION) --profile $(AWS_PROFILE) \
-		--query 'Volumes[].[VolumeId,Size,State,VolumeType]' --output table
-
-tf-init:
-	$(TF_RUN) init $(BACKEND_CFG)
-
-tf-fmt:
-	$(TF_RUN) fmt -recursive
-
-tf-validate:
-	$(TF_RUN) validate
-
-tf-plan:
-	$(TF_RUN) plan
-
-tf-apply:
-	$(TF_RUN) apply
-
-tf-destroy:
-	$(TF_RUN) destroy
+test-host:
+	$(PYTHON_BIN) -m pytest -q tests --ignore=tests/test_silver_and_gold_spark.py \
+	  --ignore=tests/test_clickhouse_live_integration.py
 
 ingest-build:
-	$(CONTAINER_RT) build -t $(INGEST_IMG) ./ingestion
+	$(CONTAINER_RT) build -f ./ingestion/Dockerfile -t $(INGEST_IMG) .
 
 ingest-run:
 	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is not set. Define BUCKET in .env or pass BUCKET=..." >&2; exit 1)
 	@test -n "$(START)" || (echo "ERROR: START is required (e.g. START=2026-11-01T00)" >&2; exit 1)
 	@test -n "$(END)" || (echo "ERROR: END is required (e.g. END=2026-11-01T00)" >&2; exit 1)
-	$(CONTAINER_RT) run --rm $(USER_FLAGS) $(AWS_MOUNT_FLAGS) \
+	$(CONTAINER_RT) run --rm $(USER_FLAGS) $(STORAGE_ENV) \
 		$(INGEST_IMG) \
 		--bucket $(BUCKET) \
 		--region $(AWS_REGION) \
@@ -126,7 +67,7 @@ spark-silver:
 	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is not set. Define BUCKET in .env or pass BUCKET=..." >&2; exit 1)
 	@test -n "$(START)" || (echo "ERROR: START is required (e.g. START=2026-11-01T00)" >&2; exit 1)
 	@test -n "$(END)" || (echo "ERROR: END is required (e.g. END=2026-11-01T00)" >&2; exit 1)
-	$(CONTAINER_RT) run --rm -u $(shell id -u):$(shell id -g) $(SPARK_AWS_MOUNT_FLAGS) \
+	$(CONTAINER_RT) run --rm -u $(shell id -u):$(shell id -g) $(STORAGE_ENV) \
 		$(SPARK_IMG) \
 		/opt/spark/bin/spark-submit \
 		--master "$(SPARK_MASTER)" \
@@ -145,7 +86,7 @@ spark-gold:
 	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is not set. Define BUCKET in .env or pass BUCKET=..." >&2; exit 1)
 	@test -n "$(START_DATE)" || (echo "ERROR: START_DATE is required (e.g. START_DATE=2026-11-01)" >&2; exit 1)
 	@test -n "$(END_DATE)" || (echo "ERROR: END_DATE is required (e.g. END_DATE=2026-11-01)" >&2; exit 1)
-	$(CONTAINER_RT) run --rm -u $(shell id -u):$(shell id -g) $(SPARK_AWS_MOUNT_FLAGS) \
+	$(CONTAINER_RT) run --rm -u $(shell id -u):$(shell id -g) $(STORAGE_ENV) \
 		$(SPARK_IMG) \
 		/opt/spark/bin/spark-submit \
 		--master "$(SPARK_MASTER)" \
@@ -162,7 +103,7 @@ spark-gold:
 
 spark-maintenance:
 	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is not set. Define BUCKET in .env or pass BUCKET=..." >&2; exit 1)
-	$(CONTAINER_RT) run --rm -u $(shell id -u):$(shell id -g) $(SPARK_AWS_MOUNT_FLAGS) \
+	$(CONTAINER_RT) run --rm -u $(shell id -u):$(shell id -g) $(STORAGE_ENV) \
 		$(SPARK_IMG) \
 		/opt/spark/bin/spark-submit \
 		--master "$(SPARK_MASTER)" \
@@ -191,7 +132,7 @@ replay-run:
 	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is not set. Define BUCKET in .env or pass BUCKET=..." >&2; exit 1)
 	@test -n "$(START)" || (echo "ERROR: START is required (e.g. START=2026-11-01T00)" >&2; exit 1)
 	@test -n "$(END)" || (echo "ERROR: END is required (e.g. END=2026-11-01T00)" >&2; exit 1)
-	$(CONTAINER_RT) run --rm --network $(STREAM_NET) $(USER_FLAGS) $(AWS_MOUNT_FLAGS) \
+	$(CONTAINER_RT) run --rm --network $(STREAM_NET) $(USER_FLAGS) $(STORAGE_ENV) \
 		$(REPLAY_IMG) \
 		--bucket $(BUCKET) \
 		--region $(AWS_REGION) \
@@ -201,7 +142,7 @@ replay-run:
 
 spark-stream:
 	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is not set. Define BUCKET in .env or pass BUCKET=..." >&2; exit 1)
-	$(CONTAINER_RT) run --rm --name wiki-obs-spark-stream --network $(STREAM_NET) -u $(shell id -u):$(shell id -g) $(SPARK_AWS_MOUNT_FLAGS) \
+	$(CONTAINER_RT) run --rm --name wiki-obs-spark-stream --network $(STREAM_NET) -u $(shell id -u):$(shell id -g) $(STORAGE_ENV) \
 		$(SPARK_IMG) \
 		/opt/spark/bin/spark-submit \
 		--master "$(SPARK_MASTER)" \
@@ -232,7 +173,7 @@ serving-load:
 	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is required (set in local .env or pass BUCKET=...)" >&2; exit 1)
 	@test -n "$(START_DATE)" || (echo "ERROR: START_DATE is required (e.g. START_DATE=2026-11-01)" >&2; exit 1)
 	@test -n "$(END_DATE)" || (echo "ERROR: END_DATE is required (e.g. END_DATE=2026-11-01)" >&2; exit 1)
-	$(CONTAINER_RT) run --rm --network $(SERVING_NET) $(USER_FLAGS) $(AWS_MOUNT_FLAGS) \
+	$(CONTAINER_RT) run --rm --network $(SERVING_NET) $(USER_FLAGS) $(STORAGE_ENV) \
 		$(SERVING_IMG) \
 		python load_clickhouse.py \
 		--bucket $(BUCKET) \
@@ -246,7 +187,7 @@ serving-load:
 serving-bench:
 	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is required (set in local .env or pass BUCKET=...)" >&2; exit 1)
 	@test -n "$(TARGET_DATE)" || (echo "ERROR: TARGET_DATE is required (e.g. TARGET_DATE=2026-11-01)" >&2; exit 1)
-	$(CONTAINER_RT) run --rm --network $(SERVING_NET) $(USER_FLAGS) $(AWS_MOUNT_FLAGS) \
+	$(CONTAINER_RT) run --rm --network $(SERVING_NET) $(USER_FLAGS) $(STORAGE_ENV) \
 		$(SERVING_IMG) \
 		python benchmark_raw_vs_preagg.py \
 		--bucket $(BUCKET) \
@@ -261,20 +202,11 @@ serving-ui:
 		$(SERVING_IMG) \
 		streamlit run dashboard.py --server.address=0.0.0.0 --server.port=8501
 
-pull-results:
-	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is required (set in local .env or pass BUCKET=...)" >&2; exit 1)
-	@mkdir -p results
-	$(CONTAINER_RT) run --rm $(USER_FLAGS) $(AWS_MOUNT_FLAGS) \
-		-v "$(CURDIR)/results:/results" \
-		$(AWS_IMG) \
-		s3 sync "s3://$(BUCKET)/experiments/" /results \
-		--region $(AWS_REGION)
-
 spark-bench-layout:
 	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is required (set in local .env or pass BUCKET=...)" >&2; exit 1)
 	@test -n "$(START_DATE)" || (echo "ERROR: START_DATE is required (e.g. START_DATE=2026-11-01)" >&2; exit 1)
 	@test -n "$(END_DATE)" || (echo "ERROR: END_DATE is required (e.g. END_DATE=2026-11-01)" >&2; exit 1)
-	$(CONTAINER_RT) run --rm -u $(shell id -u):$(shell id -g) $(SPARK_AWS_MOUNT_FLAGS) \
+	$(CONTAINER_RT) run --rm -u $(shell id -u):$(shell id -g) $(STORAGE_ENV) \
 		$(SPARK_IMG) \
 		/opt/spark/bin/spark-submit \
 		--master "$(SPARK_MASTER)" \
@@ -290,7 +222,7 @@ spark-bench-layout:
 spark-verify-stream:
 	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is required (set in local .env or pass BUCKET=...)" >&2; exit 1)
 	@test -n "$(CHECKPOINT_NAME)" || (echo "ERROR: CHECKPOINT_NAME is required (e.g. CHECKPOINT_NAME=smoke-v2)" >&2; exit 1)
-	$(CONTAINER_RT) run --rm -u $(shell id -u):$(shell id -g) $(SPARK_AWS_MOUNT_FLAGS) \
+	$(CONTAINER_RT) run --rm -u $(shell id -u):$(shell id -g) $(STORAGE_ENV) \
 		$(SPARK_IMG) \
 		/opt/spark/bin/spark-submit \
 		--master "$(SPARK_MASTER)" \
@@ -303,21 +235,6 @@ spark-verify-stream:
 		--checkpoint-name $(CHECKPOINT_NAME) \
 		$(EXTRA_ARGS)
 
-EMR_WAREHOUSE_PREFIX ?= iceberg-warehouse-glue
-
-hourly-emr:
-	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is required (set in local .env or pass BUCKET=...)" >&2; exit 1)
-	@test -n "$(APP_ID)" || (echo "ERROR: APP_ID is required for hourly-emr (refusing to fall back to local Spark)" >&2; exit 1)
-	@test -n "$(EXECUTION_ROLE_ARN)" || (echo "ERROR: EXECUTION_ROLE_ARN is required for hourly-emr" >&2; exit 1)
-	EXECUTION_BACKEND=emr_serverless \
-	CATALOG_TYPE=glue \
-	WAREHOUSE_PREFIX="$(EMR_WAREHOUSE_PREFIX)" \
-	BUCKET="$(BUCKET)" \
-	AWS_REGION="$(AWS_REGION)" \
-	APP_ID="$(APP_ID)" \
-	EXECUTION_ROLE_ARN="$(EXECUTION_ROLE_ARN)" \
-	bash scripts/run_hourly_pipeline.sh $(EXTRA_ARGS)
-
 hourly-local:
 	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is required (set in local .env or pass BUCKET=...)" >&2; exit 1)
 	EXECUTION_BACKEND=local_spark \
@@ -325,6 +242,8 @@ hourly-local:
 	WAREHOUSE_PREFIX="$(WAREHOUSE_PREFIX)" \
 	BUCKET="$(BUCKET)" \
 	AWS_REGION="$(AWS_REGION)" \
+	$(if $(S3_ENDPOINT),S3_ENDPOINT="$(S3_ENDPOINT)") \
+	$(if $(S3_ENV_FILE),S3_ENV_FILE="$(S3_ENV_FILE)") \
 	bash scripts/run_hourly_pipeline.sh $(EXTRA_ARGS)
 
 ch-migrate:
@@ -338,69 +257,13 @@ ch-migrate:
 		python migrations.py --database "$(or $(CH_DB),wiki_obs)" $(EXTRA_ARGS)
 
 test:
-	pytest -v tests/
+	$(PYTHON_BIN) -m pytest -v tests/
 
 test-local-build:
 	bash scripts/run_local_tests.sh --rebuild --build-only
 
 test-local:
 	bash scripts/run_local_tests.sh
-
-cloud-preflight:
-	$(PYTHON_BIN) scripts/cloud_preflight.py $(EXTRA_ARGS)
-
-stream-emr-start:
-	@test -n "$(SESSION_ID)" || (echo "ERROR: SESSION_ID is required" >&2; exit 1)
-	@test -n "$(CHECKPOINT_NAME)" || (echo "ERROR: CHECKPOINT_NAME is required" >&2; exit 1)
-	@test -n "$(TOPIC)" || (echo "ERROR: TOPIC is required" >&2; exit 1)
-	@test -n "$(BOOTSTRAP_SERVERS)" || (echo "ERROR: BOOTSTRAP_SERVERS is required" >&2; exit 1)
-	@test -n "$(DEADLINE_MINUTES)" || (echo "ERROR: DEADLINE_MINUTES is required" >&2; exit 1)
-	@test -n "$(MAX_COMPUTE_USD)" || (echo "ERROR: MAX_COMPUTE_USD is required" >&2; exit 1)
-	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is required" >&2; exit 1)
-	@test -n "$(APP_ID)" || (echo "ERROR: APP_ID is required" >&2; exit 1)
-	@test -n "$(EXECUTION_ROLE_ARN)" || (echo "ERROR: EXECUTION_ROLE_ARN is required" >&2; exit 1)
-	$(PYTHON_BIN) scripts/stream_emr_controller.py start \
-		--session-id "$(SESSION_ID)" \
-		--checkpoint-name "$(CHECKPOINT_NAME)" \
-		--topic "$(TOPIC)" \
-		--bootstrap-servers "$(BOOTSTRAP_SERVERS)" \
-		--deadline-minutes "$(DEADLINE_MINUTES)" \
-		--max-compute-usd "$(MAX_COMPUTE_USD)" \
-		--bucket "$(BUCKET)" \
-		--region "$(AWS_REGION)" \
-		--profile "$(AWS_PROFILE)" \
-		--app-id "$(APP_ID)" \
-		--execution-role-arn "$(EXECUTION_ROLE_ARN)" \
-		--warehouse-prefix "$(EMR_WAREHOUSE_PREFIX)" \
-		$(EXTRA_ARGS)
-
-stream-emr-status:
-	@test -n "$(SESSION_ID)" || (echo "ERROR: SESSION_ID is required" >&2; exit 1)
-	$(PYTHON_BIN) scripts/stream_emr_controller.py status \
-		--session-id "$(SESSION_ID)" \
-		--region "$(AWS_REGION)" \
-		--profile "$(AWS_PROFILE)" \
-		$(EXTRA_ARGS)
-
-stream-emr-stop:
-	@test -n "$(SESSION_ID)" || (echo "ERROR: SESSION_ID is required" >&2; exit 1)
-	$(PYTHON_BIN) scripts/stream_emr_controller.py stop \
-		--session-id "$(SESSION_ID)" \
-		--region "$(AWS_REGION)" \
-		--profile "$(AWS_PROFILE)" \
-		$(EXTRA_ARGS)
-
-experiment-plan:
-	@test -n "$(BUDGET_USD)" || (echo "ERROR: BUDGET_USD is required (never auto-assumed)" >&2; exit 1)
-	@test -n "$(BUCKET)" || (echo "ERROR: BUCKET is required" >&2; exit 1)
-	@test -n "$(START_DATE)" || (echo "ERROR: START_DATE is required" >&2; exit 1)
-	@test -n "$(END_DATE)" || (echo "ERROR: END_DATE is required" >&2; exit 1)
-	$(PYTHON_BIN) scripts/experiment_plan.py \
-		--budget-usd "$(BUDGET_USD)" \
-		--bucket "$(BUCKET)" \
-		--start-date "$(START_DATE)" \
-		--end-date "$(END_DATE)" \
-		$(EXTRA_ARGS)
 
 serving-queries:
 	@test -n "$(START_DATE)" || (echo "ERROR: START_DATE is required" >&2; exit 1)
@@ -419,13 +282,3 @@ serving-queries:
 
 serving-sensitivity:
 	$(PYTHON_BIN) serving/analyze_burst_sensitivity.py --fixture-demo $(EXTRA_ARGS)
-
-plot-charts:
-	@test -n "$(RESULTS_DIR)" || (echo "ERROR: RESULTS_DIR is required" >&2; exit 1)
-	$(PYTHON_BIN) scripts/plot_experiment_charts.py \
-		--results-dir "$(RESULTS_DIR)" \
-		--out-dir "$(or $(OUT_DIR),$(RESULTS_DIR)/charts)" \
-		$(EXTRA_ARGS)
-
-stream-emr-bench:
-	$(PYTHON_BIN) scripts/run_emr_stream_experiments.py $(EXTRA_ARGS)

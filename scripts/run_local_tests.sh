@@ -34,7 +34,7 @@ while [[ $# -gt 0 ]]; do
             cat <<'EOF'
 Usage: scripts/run_local_tests.sh [--rebuild] [--build-only] [--report-json PATH]
 
-Runs the full local test gate without AWS credentials:
+Runs the full local test gate without cloud credentials:
   1. Host unit/contract tests (.venv/bin/python -m pytest)
   2. Spark + Iceberg integration tests inside wiki-obs-spark-test:0.1 (0 skips required)
   3. Live ClickHouse integration tests inside wiki-obs-serving-test:0.1 against an isolated ClickHouse container (0 skips required)

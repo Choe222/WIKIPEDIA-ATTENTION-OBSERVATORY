@@ -8,7 +8,6 @@ import io
 import json
 from pathlib import Path
 import statistics
-import sys
 from typing import Any, Iterable
 
 
@@ -183,7 +182,7 @@ def _collect_s3_logs(s3_uri: str, region: str, profile: str = "") -> list[tuple[
 def analyze_event_logs(
     input_path: str,
     *,
-    region: str = "ap-southeast-2",
+    region: str = "sg-sin-1",
     profile: str = "",
 ) -> dict[str, Any]:
     """Load and aggregate Spark event logs from a local file/directory or S3 URI prefix."""
@@ -239,7 +238,7 @@ def render_markdown(report: dict[str, Any]) -> str:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", required=True, help="Local directory/file or s3://bucket/prefix")
-    parser.add_argument("--region", default="ap-southeast-2")
+    parser.add_argument("--region", default="sg-sin-1")
     parser.add_argument("--profile", default="")
     parser.add_argument("--out-json", default="", help="Optional output JSON file")
     parser.add_argument("--out-md", default="", help="Optional output Markdown report file")
