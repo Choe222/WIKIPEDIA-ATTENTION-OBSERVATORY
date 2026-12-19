@@ -84,7 +84,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", required=True, choices=["parity", "boundary"])
     parser.add_argument("--bucket", required=True)
-    parser.add_argument("--region", default="ap-southeast-2")
+    parser.add_argument("--region", default="sg-sin-1")
     parser.add_argument("--warehouse-prefix", default="iceberg-warehouse-k3s-v2")
     parser.add_argument("--stream-warehouse-prefix", default="iceberg-warehouse-k3s-v2-stream")
     parser.add_argument("--silver-table", default="lakehouse.silver.pageviews_hourly")

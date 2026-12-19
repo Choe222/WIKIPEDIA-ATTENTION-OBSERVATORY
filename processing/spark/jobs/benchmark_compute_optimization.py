@@ -14,7 +14,8 @@ from typing import Any
 
 from pyspark.sql import SparkSession
 
-from processing.common.s3a import apply_s3a_configs
+from processing.common.spark_utils import create_iceberg_spark_session as create_spark_session
+from processing.common.time_utils import parse_utc_date
 
 logging.basicConfig(
     level=logging.INFO,
@@ -22,16 +23,6 @@ logging.basicConfig(
     stream=sys.stdout,
 )
 logger = logging.getLogger(__name__)
-
-
-def parse_utc_date(value: str) -> date:
-    """Parse YYYY-MM-DD into a date object."""
-    try:
-        return datetime.strptime(value, "%Y-%m-%d").date()
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(
-            f"Invalid date format '{value}'. Expected YYYY-MM-DD."
-        ) from exc
 
 
 def parse_partitions_csv(value: str) -> list[int]:
@@ -49,49 +40,6 @@ def parse_partitions_csv(value: str) -> list[int]:
     if not parts:
         raise argparse.ArgumentTypeError("At least one partition count is required")
     return parts
-
-
-def create_spark_session(
-    bucket: str,
-    region: str,
-    app_name: str,
-    catalog_type: str = "hadoop",
-    warehouse_prefix: str = "iceberg-warehouse",
-    warehouse_uri: str | None = None,
-) -> SparkSession:
-    """Create a SparkSession configured for Apache Iceberg (Hadoop S3A/local or AWS Glue)."""
-    builder = (
-        SparkSession.builder.appName(app_name)
-        .config("spark.sql.session.timeZone", "UTC")
-        .config(
-            "spark.sql.extensions",
-            "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions",
-        )
-        .config("spark.sql.catalog.lakehouse", "org.apache.iceberg.spark.SparkCatalog")
-        .config("spark.sql.catalog.lakehouse.cache-enabled", "false")
-    )
-    if catalog_type == "glue":
-        warehouse_path = warehouse_uri or f"s3://{bucket}/{warehouse_prefix}"
-        builder = (
-            builder.config(
-                "spark.sql.catalog.lakehouse.catalog-impl",
-                "org.apache.iceberg.aws.glue.GlueCatalog",
-            )
-            .config(
-                "spark.sql.catalog.lakehouse.io-impl",
-                "org.apache.iceberg.aws.s3.S3FileIO",
-            )
-            .config("spark.sql.catalog.lakehouse.warehouse", warehouse_path)
-            .config("spark.sql.catalog.lakehouse.client.region", region)
-        )
-    else:
-        warehouse_path = warehouse_uri or f"s3a://{bucket}/{warehouse_prefix}"
-        builder = builder.config("spark.sql.catalog.lakehouse.type", "hadoop").config(
-            "spark.sql.catalog.lakehouse.warehouse", warehouse_path
-        )
-        if warehouse_path.startswith("s3a://"):
-            builder = apply_s3a_configs(builder, region, fast_upload=True)
-    return builder.getOrCreate()
 
 
 def build_benchmark_sql(table_name: str, start_ts: str, end_ts: str) -> str:
@@ -200,13 +148,30 @@ def run_optimization_matrix(
             all_checksums_match = False
 
         samples_ms: list[float] = []
-        for _ in range(runs):
+        timed_digests: list[str] = []
+        executed_plan_text = ""
+        for run_idx in range(runs):
+            df_run = spark.sql(sql)
             t0 = time.perf_counter()
-            spark.sql(sql).collect()
+            run_rows = df_run.collect()
             samples_ms.append(round((time.perf_counter() - t0) * 1000.0, 3))
+            # Hash timed run results outside the clock so correctness of every timed repetition is verified.
+            run_digest = canonical_rows_digest(run_rows)
+            timed_digests.append(run_digest)
+            if run_digest != baseline_digest or len(run_rows) != baseline_rows:
+                all_checksums_match = False
+            if run_idx == 0:
+                try:
+                    executed_plan_text = str(df_run._jdf.queryExecution().executedPlan().toString())
+                except Exception:
+                    executed_plan_text = ""
 
+        final_plan_has_aqe_shuffle = (
+            "AQEShuffleRead" in executed_plan_text if executed_plan_text else has_aqe_shuffle
+        )
         med_ms = round(statistics.median(samples_ms), 3)
         stdev_ms = round(statistics.pstdev(samples_ms), 3) if len(samples_ms) > 1 else 0.0
+        timed_match = all(d == baseline_digest for d in timed_digests)
         results.append(
             {
                 "config_id": f"aqe_{'on' if aqe else 'off'}_p{p_count}",
@@ -220,11 +185,13 @@ def run_optimization_matrix(
                 "stdev_ms": stdev_ms,
                 "row_count": row_count,
                 "result_sha256": digest,
-                "matches_baseline": digest == baseline_digest and row_count == baseline_rows,
+                "timed_digests": timed_digests,
+                "timed_runs_match_baseline": timed_match,
+                "matches_baseline": digest == baseline_digest and row_count == baseline_rows and timed_match,
                 "plan_has_exchange": has_exchange,
                 "plan_has_adaptive": has_adaptive_plan,
-                "plan_has_aqe_shuffle": has_aqe_shuffle,
-                "explain_snippet": explain_text[:3000],
+                "plan_has_aqe_shuffle": final_plan_has_aqe_shuffle,
+                "explain_snippet": (executed_plan_text or explain_text)[:3000],
             }
         )
 
@@ -257,10 +224,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="Benchmark Spark compute optimizations (O01 EXPLAIN, O02 shuffle partitions, O06 AQE)."
     )
     parser.add_argument("--bucket", required=True, help="S3 lakehouse bucket name")
-    parser.add_argument("--region", default="ap-southeast-2", help="AWS region")
+    parser.add_argument("--region", default="sg-sin-1", help="Object storage region")
     parser.add_argument(
         "--catalog-type",
-        choices=["hadoop", "glue"],
+        choices=["hadoop"],
         default="hadoop",
         help="Iceberg catalog backend",
     )
