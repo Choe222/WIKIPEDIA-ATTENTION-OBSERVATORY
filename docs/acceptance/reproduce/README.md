@@ -1,6 +1,6 @@
 # Reproducing the local acceptance run
 
-Run from the repository root with Docker, the project Python environment and a new working directory. This recipe uses no AWS credentials. The measured images are listed in [images.txt](../images.txt) in the order Spark test, serving test, replay, Kafka and ClickHouse. Sources are mounted read-only from this checkout. The only host port is the dashboard on loopback. Use a fresh Docker network and unused container names. Stop if creation fails.
+Run from the repository root with Docker, the project Python environment and a new working directory. This recipe uses no cloud credentials. The measured images are listed in [images.txt](../images.txt) in the order Spark test, serving test, replay, Kafka and ClickHouse. Sources are mounted read-only from this checkout. The only host port is the dashboard on loopback. Use a fresh Docker network and unused container names. Stop if creation fails.
 
 The adapters in this folder replace HTTP playback and S3 object access with local files. Spark writes a real HadoopCatalog warehouse, and PyIceberg scans the snapshots selected by the production publication functions. This does not test S3 policy enforcement, cloud credentials or distributed deployment.
 

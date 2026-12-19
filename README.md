@@ -1,65 +1,72 @@
 # Wikipedia Attention Observatory
 
-Project 5 · Big Data Storage and Processing 2026
+Project 5 · Big Data Storage and Processing · Group 1
 
-How does attention change across English and Vietnamese Wikipedia, and how quickly can a distributed system detect and serve those changes?
+Which English (`en`, `en.m`) and Vietnamese (`vi`, `vi.m`) Wikipedia pages suddenly attract more readers than usual? Spark builds hourly Silver and daily/burst Gold tables from Wikimedia archives using Iceberg (`HadoopCatalog` on S3-compatible Object Storage or local storage), while Kafka replay tests streaming ingestion and atomic ClickHouse publication into Streamlit. **Burst detection (`M0`) runs in batch.**
 
-The pipeline preserves Wikimedia hourly archives in object storage. Spark builds Iceberg tables from historical data and processes Kafka replay. ClickHouse serves the published aggregates to a Streamlit dashboard.
+[Slides](reports/slide.pdf) · [Technical report](reports/report.pdf) · [Verified trial summary](docs/verification.csv) · [Setup & operations](docs/setup-and-operations.md)
 
-**Start here** · [Technical report](reports/technical-report.pdf) · [Slides](reports/main.pdf)
+## System architec2ture
 
-## System architecture
-
-[![Hourly Wikimedia archives feed Spark batch processing and Kafka replay. Each path publishes separate Iceberg and ClickHouse tables for Streamlit.](docs/architecture/Logical_Architecture.png)](docs/architecture/Logical_Architecture.pdf)
+[![Hourly Wikimedia archives feed Spark batch processing and Kafka replay. Each path publishes separate Iceberg and ClickHouse tables for Streamlit.](docs/architecture/Logical_Architecture.png)](reports/report.pdf#page=16)
 
 <details>
 <summary>View the four-node Kubernetes deployment</summary>
 
-[![Four k3s hosts each run a Spark worker. The controller also hosts the Spark master and client driver. All four hosts share object storage.](docs/architecture/Deployment_Architecture.png)](docs/architecture/Deployment_Architecture.pdf)
+[![Four k3s hosts each run a Spark worker. The controller also hosts the Spark master and client driver. All four hosts share object storage.](docs/architecture/Deployment_Architecture.png)](reports/report.pdf#page=17)
 
 </details>
 
-[Architecture decisions and recovery boundaries](docs/architecture.md)
+See [Technical report — Logical & Physical Architecture](reports/report.pdf#page=16) and [Setup & recovery boundaries](docs/setup-and-operations.md#recovery).
 
-## Quick start
+Deployment targets:
+- **Local Docker / host environment:** Run offline unit tests (`make test-host`), full Docker integration suites (`make test-local`), or reproduce a 24-hour local run via [the local reproduction guide](docs/acceptance/reproduce/README.md).
+- **4-node Linode k3s + Object Storage:** See [Setup and operations](docs/setup-and-operations.md) and [cluster manifests](infra/k8s/).
 
-From a fresh checkout, run the host checks on Linux with Python 3.10+ and Git. These tests use fixtures. They require neither a cloud account nor a dataset download.
+## Run locally
+
+From the repository root on Linux with Python 3.10+ and Make, prepare the host virtual environment and run offline unit/contract tests (no cloud account, dataset download, or Docker required):
 
 ```bash
 python3 -m venv .venv
 .venv/bin/python -m pip install -r ingestion/requirements.txt pytest
-.venv/bin/python -m pytest -q tests --ignore=tests/test_silver_and_gold_spark.py --ignore=tests/test_clickhouse_live_integration.py
+make test-host
 ```
 
-- **Test the data engines.** With Docker running, use `make test-local` for the Spark, Iceberg and ClickHouse integration suites.
-- **Reproduce one day.** Follow the [local replay guide](docs/acceptance/reproduce/README.md) for the 24 hourly files, Kafka, Spark and dashboard. Compare the output with the [recorded local trial](docs/acceptance/README.md). The sampled batch and stream should agree on 102,795 keys and 540,970 views.
-- **Inspect the distributed run.** The [four-node setup](docs/setup-and-operations.md) processed 888 input hours and published 720 hours for November 2026. Open the [batch](docs/cloud-final/ui/batch_en.pdf), [replay](docs/cloud-final/ui/stream_en.pdf) and [historical burst](docs/cloud-final/ui/archive_bursts.pdf) captures without deploying a cluster.
+To run Docker integration tests (`test_silver_and_gold_spark.py` and `test_clickhouse_live_integration.py`) with a running Docker daemon:
 
-## Check the five experiments
+```bash
+make test-local-build
+make test-local
+```
 
-| Experiment | Observed result | Evidence |
-|---|---|---|
-| E01 · Query optimization | Matching results. ClickHouse detail and preaggregation took 44.326 and 5.051 ms respectively. | [Benchmark](docs/cloud-final/e01_raw_vs_preagg.md) |
-| E02 · Storage layout | Partitioning by language reduced planned bytes by 98.8% for VI, but latency rose from 5.24 to 5.86 s. | [Layout comparison](docs/cloud-final/storage_layout.json) |
-| E03 · Batch scaling | Median runtime fell from 131 to 111 to 105 s with 1, 2 and 4 workers. | [Nine runs](docs/cloud-final/batch_scaleout_fixed_shuffle.csv) |
-| E04 · Streaming | At 3,000 events/s the estimated backlog remained at 60,060 after 455 s of draining. | [Rates](docs/cloud-final/e04_stages_meta.jsonl) · [Lag](docs/cloud-final/e04_distributed_lag.jsonl) |
-| E05 · Recovery | First checkpoint covering the full sampled input after worker loss (129 s) and driver restart (135 s). Both trials reconciled 10,000 keys without duplicates. The ephemeral broker trial ended with zero rows. | [Progress](docs/cloud-final/e05_progress.csv) · [Verification](docs/experiments-and-benchmarks.md) |
+| Goal | Where to start |
+|---|---|
+| Offline unit & contract tests | Run `make test-host` |
+| Docker Spark + ClickHouse integration tests | Start Docker and run `make test-local` |
+| Reproduce a 24h run locally | Follow [the local reproduction guide](docs/acceptance/reproduce/README.md) and compare with [sample parity](docs/acceptance/parity.json) |
+| Deploy & operate on Linode k3s | Read [Setup and operations](docs/setup-and-operations.md) and configure [`.env.example`](.env.example) as `.env` |
+| Inspect verified trial records | See [verified trial CSV](docs/verification.csv) and [reference k3s artifacts](docs/cloud-final/) |
 
-## Project evidence
+## Key verification findings
 
-[Configuration](.env.example)
+The deployed four-node k3s cluster processed 888 hourly archives (`168h` causal history + `720h` November traffic) and was re-verified independently across correctness (`0A`, `P08`, `atomic_only`), scaling, storage layout, streaming rate limits, fault injection, and `EN/VI` sensitivity (details in [the technical report](reports/report.pdf) and [defense slides](reports/slide.pdf)):
 
-Published measurements retain the cluster specifications used for each experiment. The archive uses aliases for run and publication IDs. Wall-clock dates are omitted. Replay timing is in seconds from the first observation or stage origin, and fault timing starts at injection. Wikimedia event dates are preserved. The archived summaries are for analysis only. Generate fresh manifests for deployment.
+| Question | Verified Observation |
+|---|---|
+| **Q1. Correctness & Parity** | Independent `0A` matched `4/4` UTC hours; `M0` matched `3,461/3,461` Gold rows. Consecutive `2h` `P08` passed data parity and A/B snapshots (`3/3`), failed strict checkpoint parity (`141/20` vs `140/19`) on initial runs, and passed `3/3` in producer-free Spark checkpoint resume; ClickHouse atomic fault retest passed. |
+| **Q2. Batch Scale-out** | Doubling workers (`2w → 4w`) sped up Silver `192h` by `1.85×` (`994.6s → 537.5s`) and Gold `5d` by `1.76×` (`1808.2s → 1024.8s`), whereas `8h` (`1.05×`) was bounded by startup/commit overhead on 8 non-splittable `.gz` files. `1w` hit heap OOM on `192h` and Gold `5d`. |
+| **Q3. Partitioning & Preaggregation** | Partitioning by `day_lang` sped up selective Vietnamese queries up to `2.63×`, with neutral/slower results on broad English scans. In ClickHouse serving (`198.98M` rows), `en q03 c=4` failed baseline OOM (`Code 241`, `1/8` uncached), while an isolated preaggregated `page_totals` experiment (`17.49M` rows) reached `8/8` (`100%` success, `0` errors). |
+| **Q4. Streaming Sustainability** | `E04_CONT` (`9/9` valid runs) held stable backlog (`<=1%` slope) at `550 ev/s` and saturated linearly at `800 ev/s` (`+108.5..+129.0 ev/s` against `~670–690 ev/s` consumer throughput). Reaching `drain=0` after producer stop does not imply live sustainability. |
+| **Q5. Fault Recovery (`E05`)** | Control (`3/3`), `driver` restart (`3/3`), and `broker_pvc` (`3/3` on same-node `local-path` PVC, not proving node-loss HA) recovered cleanly; all `3/3` active `worker` kills failed due to `localCheckpoint(eager=True)` block loss (`LocalCheckpointRDD.compute`) without driver auto-restart (future work). |
+| **Q6. EN/VI Scale & M0** | November traffic spans `159.83×` views and `11.34×` distinct pages (`EN` vs `VI`), with `92.8%` of `VI` page-hours at `(0,5]`. `M1 (100,50)` raised `VI` synthetic spike recall `(5,20] 8× 6h` from `15.2%` to `62.0%` (`+0.48%` total alerts vs `+98.3%` for `Global-50`). Production `M0` remains unchanged pending labeled false-positive data. |
 
-| Question | Documentation | Supporting files |
-|---|---|---|
-| How are data and computation distributed? | [Architecture](docs/architecture.md) | [Logical flow](docs/architecture/Logical_Architecture.pdf) · [Deployment](docs/architecture/Deployment_Architecture.pdf) |
-| Which hours and rows were processed? | [Dataset and quality](docs/dataset-and-data-quality.md) | [Ingestion](docs/cloud-final/ingest_manifest_888h.json) · [Silver](docs/cloud-final/silver_data_quality_manifest.json) · [Gold](docs/cloud-final/gold_publication_manifest.json) |
-| What counts as a burst? | [Metric, historical examples and language comparison](docs/attention-metric-specification.md) | [Historical cases](docs/cloud-final/a06_historical_bursts.json) |
-| How does the system scale and recover? | [Experiments and interpretation](docs/experiments-and-benchmarks.md) | [Measurements and logs](docs/cloud-final/) · [Charts](docs/charts/) |
+## Code map
 
-## Review and rebuild
-
-Use the [requirements audit](docs/requirements-audit.md) to locate supporting evidence. From the repo root, run `python scripts/plot_attention.py` with Matplotlib installed to rebuild the [edition comparison](docs/charts/attention.pdf).
-
-For a recorded walkthrough open [EN](docs/acceptance/batch.pdf) and [VI](docs/acceptance/batch-vi.pdf), then compare [early](docs/acceptance/stream1.pdf) and [later replay](docs/acceptance/stream2.pdf). Check coverage against the [local publication](docs/acceptance/batch-publication.json). Use the [historical cases](docs/attention-metric-specification.md) for the separate full-month Gold results. These captures do not require a live cluster. The [browser verification](docs/acceptance/refresh.csv) records both states observed after publishing retained snapshots to a fresh ClickHouse instance.
+- [ingestion/](ingestion/) — Wikimedia archive downloader and S3-compatible uploader
+- [processing/spark/jobs/](processing/spark/jobs/) — Spark Silver, Gold (`M0`), Structured Streaming, Iceberg maintenance, layout/compute benchmarks, and parity/recovery verifiers
+- [streaming/replay_producer.py](streaming/replay_producer.py) — Paced Kafka replay producer with hourly completion markers
+- [serving/](serving/) — Atomic ClickHouse batch/stream publishers, SQL benchmarks, burst sensitivity analyzer, and Streamlit UI (`serving/dashboard.py`)
+- [infra/k8s/](infra/k8s/) — Linode k3s manifests for Spark, Kafka, ClickHouse, and Streamlit
+- [scripts/](scripts/) — Linode cluster lifecycle CLI, hourly orchestrator, local/cloud runners, and independent `0A`/`8A`/`M0` verification scripts
+- [tests/](tests/) — Offline host contract/unit suite (`make test-host`) and Docker integration suites (`make test-local`)
