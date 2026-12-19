@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import gzip
 import hashlib
 import json
@@ -11,7 +11,6 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Iterator
 
 import boto3
 from confluent_kafka import Producer
@@ -24,7 +23,8 @@ try:
         compute_source_version,
         normalize_raw_pageview_line,
     )
-    from processing.common.s3a import resolve_s3_endpoint
+    from processing.common.s3a import build_s3_key, resolve_s3_endpoint
+    from processing.common.time_utils import iter_hours, parse_utc_hour
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from processing.common.normalization import (
@@ -34,7 +34,8 @@ except ImportError:
         compute_source_version,
         normalize_raw_pageview_line,
     )
-    from processing.common.s3a import resolve_s3_endpoint
+    from processing.common.s3a import build_s3_key, resolve_s3_endpoint
+    from processing.common.time_utils import iter_hours, parse_utc_hour
 
 CHUNK_SIZE_BYTES = 1024 * 1024
 MAX_SPOOL_BYTES = 32 * 1024 * 1024
@@ -65,34 +66,6 @@ class DeliveryTracker:
                 logger.error("Kafka delivery FAILED: %s", err)
         else:
             self.delivered += 1
-
-
-def parse_utc_hour(value: str) -> datetime:
-    """Parse YYYY-MM-DDTHH into a timezone-aware UTC datetime."""
-    try:
-        dt = datetime.strptime(value, "%Y-%m-%dT%H")
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(
-            f"Invalid hour format '{value}'. Expected YYYY-MM-DDTHH."
-        ) from exc
-    return dt.replace(tzinfo=timezone.utc)
-
-
-def iter_hours(start: datetime, end: datetime) -> Iterator[datetime]:
-    """Yield every UTC hour in [start, end] inclusive."""
-    current = start
-    while current <= end:
-        yield current
-        current += timedelta(hours=1)
-
-
-def build_s3_key(ts: datetime, prefix: str = "raw/pageviews") -> str:
-    """Build the Hive-partitioned S3 object key for a UTC hour."""
-    filename = f"pageviews-{ts.strftime('%Y%m%d-%H')}0000.gz"
-    return (
-        f"{prefix}/year={ts.strftime('%Y')}/month={ts.strftime('%m')}"
-        f"/day={ts.strftime('%d')}/hour={ts.strftime('%H')}/{filename}"
-    )
 
 
 def _next_source_emitted_at() -> str:
@@ -337,6 +310,7 @@ def replay_hour(
         "pending_after_flush": int(remaining),
         "completion_delivered": completion_tracker.delivered,
         "expected_record_count": checksum_acc.record_count,
+        "expected_keys": len(expected_keys) if report_ground_truth else None,
         "expected_total_views": checksum_acc.total_views,
         "canonical_checksum": checksum_acc.canonical_checksum,
         "source_revision": int(source_revision),
@@ -385,7 +359,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--report-ground-truth", action="store_true", help="Report source totals for a bounded replay experiment (requires --max-events > 0)")
     parser.add_argument("--bucket", required=True, help="S3 lakehouse bucket name")
-    parser.add_argument("--region", default="ap-southeast-2", help="AWS region")
+    parser.add_argument("--region", default="sg-sin-1", help="Object storage region")
     parser.add_argument("--bootstrap-servers", default="kafka:9092", help="Kafka bootstrap servers")
     parser.add_argument("--topic", default="wiki.pageviews.raw", help="Target Kafka topic")
     parser.add_argument("--start", required=True, type=parse_utc_hour, help="Start UTC hour (YYYY-MM-DDTHH)")
@@ -466,7 +440,7 @@ def main(argv: list[str] | None = None) -> int:
 
     run_id = args.run_id or f"replay-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
     started_at = datetime.now(timezone.utc).isoformat()
-    s3_client = boto3.client("s3", region_name=args.region, endpoint_url=resolve_s3_endpoint())
+    s3_client = boto3.client("s3", region_name=args.region, endpoint_url=resolve_s3_endpoint(args.region))
     producer = Producer(
         {
             "bootstrap.servers": args.bootstrap_servers,

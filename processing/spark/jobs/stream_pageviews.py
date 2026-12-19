@@ -4,12 +4,11 @@ import argparse
 from datetime import datetime, timezone
 import json
 import logging
+import os
 from pathlib import Path
-import random
 import re
 import sys
-import time
-from typing import Any, Callable, TypeVar
+from typing import Any
 import uuid
 
 try:
@@ -24,7 +23,10 @@ from processing.common.normalization import (
     build_versioned_line_id,
     compute_source_version,
 )
-from processing.common.s3a import apply_s3a_configs
+from processing.common.spark_utils import (
+    create_iceberg_spark_session,
+    run_with_iceberg_retry,
+)
 
 
 logging.basicConfig(
@@ -33,8 +35,6 @@ logging.basicConfig(
     stream=sys.stdout,
 )
 logger = logging.getLogger(__name__)
-
-_T = TypeVar("_T")
 
 STREAM_CHECKPOINT_VERSION = 2
 CHECKPOINT_VERSION_FILENAME = "_wiki_obs_checkpoint_version.json"
@@ -59,16 +59,6 @@ _DATE_TYPES = {"date"}
 _STRING_TYPES = {"string"}
 _INTEGRAL_TYPES = {"bigint", "long", "int", "integer", "smallint", "short", "tinyint", "byte"}
 _BOOLEAN_TYPES = {"boolean", "bool"}
-
-_CONCURRENCY_ERROR_MARKERS: tuple[str, ...] = (
-    "CommitFailedException",
-    "ValidationException",
-    "concurrent",
-    "Cannot commit",
-    "branch main has changed",
-    "Found conflicting files",
-    "Failed to commit",
-)
 
 
 class IncompatibleStreamingSchemaError(RuntimeError):
@@ -123,78 +113,21 @@ def create_spark_session(
     catalog_type: str = "hadoop",
     warehouse_prefix: str = "iceberg-warehouse",
     warehouse_uri: str | None = None,
+    catalog_uri: str | None = None,
 ) -> SparkSession:
-    """Create a SparkSession configured for Iceberg (Hadoop S3A or AWS Glue) and streaming."""
-    builder = (
-        SparkSession.builder.appName(app_name)
-        .config("spark.sql.session.timeZone", "UTC")
-        .config("spark.sql.shuffle.partitions", str(shuffle_partitions))
-        .config(
-            "spark.sql.extensions",
-            "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions",
-        )
-        .config("spark.sql.catalog.lakehouse", "org.apache.iceberg.spark.SparkCatalog")
-        .config("spark.sql.catalog.lakehouse.cache-enabled", "false")
+    """Create a SparkSession configured for Iceberg (HadoopCatalog or REST Catalog) and streaming."""
+    return create_iceberg_spark_session(
+        bucket,
+        region,
+        app_name,
+        shuffle_partitions=shuffle_partitions,
+        catalog_type=catalog_type,
+        catalog_uri=catalog_uri,
+        warehouse_prefix=warehouse_prefix,
+        warehouse_uri=warehouse_uri,
+        cache_enabled=False,
+        fast_upload=True,
     )
-    if catalog_type == "glue":
-        warehouse_path = warehouse_uri or f"s3://{bucket}/{warehouse_prefix}"
-        builder = (
-            builder.config(
-                "spark.sql.catalog.lakehouse.catalog-impl",
-                "org.apache.iceberg.aws.glue.GlueCatalog",
-            )
-            .config(
-                "spark.sql.catalog.lakehouse.io-impl",
-                "org.apache.iceberg.aws.s3.S3FileIO",
-            )
-            .config("spark.sql.catalog.lakehouse.warehouse", warehouse_path)
-            .config("spark.sql.catalog.lakehouse.client.region", region)
-        )
-    else:
-        warehouse_path = warehouse_uri or f"s3a://{bucket}/{warehouse_prefix}"
-        builder = builder.config("spark.sql.catalog.lakehouse.type", "hadoop").config(
-            "spark.sql.catalog.lakehouse.warehouse", warehouse_path
-        )
-        if warehouse_path.startswith("s3a://"):
-            builder = apply_s3a_configs(builder, region, fast_upload=True)
-    return builder.getOrCreate()
-
-
-def _is_iceberg_concurrency_conflict(exc: BaseException) -> bool:
-    seen: set[int] = set()
-    cur: BaseException | None = exc
-    while cur is not None and id(cur) not in seen:
-        seen.add(id(cur))
-        text = f"{type(cur).__name__}: {cur}".lower()
-        if any(marker.lower() in text for marker in _CONCURRENCY_ERROR_MARKERS):
-            return True
-        cur = cur.__cause__ or cur.__context__
-    return False
-
-
-def run_with_iceberg_retry(
-    fn: Callable[[], _T],
-    max_retries: int = 3,
-    base_delay: float = 0.5,
-) -> _T:
-    """Execute an Iceberg operation with bounded jittered backoff on commit conflicts."""
-    attempt = 0
-    while True:
-        try:
-            return fn()
-        except Exception as exc:
-            if attempt >= max_retries or not _is_iceberg_concurrency_conflict(exc):
-                raise
-            delay = base_delay * (2**attempt) + random.uniform(0.0, 0.25)
-            logger.warning(
-                "Iceberg commit conflict on attempt %d/%d (%s); retrying in %.2fs",
-                attempt + 1,
-                max_retries + 1,
-                type(exc).__name__,
-                delay,
-            )
-            time.sleep(delay)
-            attempt += 1
 
 
 def _field_type_name(data_type: Any) -> str:
@@ -1295,8 +1228,7 @@ def update_stream_serving_outputs(
             "%Y-%m-%dT%H:00:00Z"
         )
 
-    catalog_impl = spark.conf.get("spark.sql.catalog.lakehouse.catalog-impl", "")
-    catalog_type = "glue" if "glue" in catalog_impl.lower() else "hadoop"
+    catalog_type = spark.conf.get("spark.sql.catalog.lakehouse.type", "hadoop")
     warehouse_root = spark.conf.get("spark.sql.catalog.lakehouse.warehouse", "")
 
     run_id = f"stream-{session_id}-b{int(batch_id)}-{ts_val.astimezone(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
@@ -1736,6 +1668,29 @@ def reconcile_pending_from_journal(
     return pending_hours
 
 
+def _materialize_microbatch(batch_df: DataFrame, spark: SparkSession) -> DataFrame:
+    """Materialize a micro-batch onto durable RDD checkpoint storage when configured.
+
+    Persisting to S3/Hadoop FS (``checkpoint(eager=True)``) prevents executor loss during
+    downstream Iceberg MERGE shuffles from wiping volatile ``LocalCheckpointRDD`` blocks,
+    while falling back to ``localCheckpoint`` when no durable checkpoint directory is set.
+    """
+    sc = getattr(spark, "sparkContext", None)
+    has_durable_dir = False
+    if sc is not None and hasattr(sc, "getCheckpointDir"):
+        try:
+            ckpt_dir = sc.getCheckpointDir()
+            has_durable_dir = bool(ckpt_dir and str(ckpt_dir).strip())
+        except Exception:
+            has_durable_dir = False
+
+    if has_durable_dir and hasattr(batch_df, "checkpoint"):
+        return batch_df.checkpoint(eager=True)
+    if hasattr(batch_df, "localCheckpoint"):
+        return batch_df.localCheckpoint(eager=True)
+    return batch_df
+
+
 def make_staged_upsert_writer(
     table_name: str,
     events_table_name: str = DEFAULT_EVENTS_TABLE,
@@ -1754,14 +1709,7 @@ def make_staged_upsert_writer(
 
     def write_batch(batch_df: DataFrame, batch_id: int) -> None:
         spark = batch_df.sparkSession
-        # Eagerly checkpoint the micro-batch to executor block storage so Spark 3.5's
-        # StreamingDeduplicateWithinWatermarkExec state store is evaluated exactly once
-        # before running count() and multiple Iceberg MERGE INTO statements.
-        materialized_batch = (
-            batch_df.localCheckpoint(eager=True)
-            if hasattr(batch_df, "localCheckpoint")
-            else batch_df
-        )
+        materialized_batch = _materialize_microbatch(batch_df, spark)
         if materialized_batch.count() == 0:
             return
 
@@ -1883,7 +1831,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="Consume replayed Wikimedia pageviews from Kafka into Iceberg via Structured Streaming."
     )
     parser.add_argument("--bucket", required=True, help="S3 lakehouse bucket name")
-    parser.add_argument("--region", default="ap-southeast-2", help="AWS region")
+    parser.add_argument("--region", default="sg-sin-1", help="Object storage region")
     parser.add_argument("--bootstrap-servers", default="kafka:9092", help="Kafka bootstrap servers")
     parser.add_argument("--topic", default="wiki.pageviews.raw", help="Source Kafka topic")
     parser.add_argument(
@@ -1919,7 +1867,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--checkpoint-name",
         default="default",
-        help="Subdirectory under s3a://<bucket>/checkpoints/stream_pageviews/",
+        help="Subdirectory under s3a://<bucket>/<checkpoint-root>/",
+    )
+    parser.add_argument(
+        "--checkpoint-root",
+        default="checkpoints/stream_pageviews",
+        help="Root S3 prefix for Spark streaming checkpoints (default: checkpoints/stream_pageviews)",
     )
     parser.add_argument(
         "--trigger-seconds",
@@ -1952,9 +1905,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--catalog-type",
-        choices=["hadoop", "glue"],
+        choices=["hadoop", "rest"],
         default="hadoop",
-        help="Iceberg catalog backend (hadoop for local/single-node, glue for distributed EMR)",
+        help="Iceberg catalog backend ('hadoop' or 'rest')",
+    )
+    parser.add_argument(
+        "--catalog-uri",
+        default=os.getenv("ICEBERG_CATALOG_URI", ""),
+        help="Iceberg REST catalog endpoint URI (required when --catalog-type=rest)",
     )
     parser.add_argument(
         "--warehouse-prefix",
@@ -2006,10 +1964,12 @@ def main(argv: list[str] | None = None) -> int:
         shuffle_partitions=args.shuffle_partitions,
         catalog_type=args.catalog_type,
         warehouse_prefix=args.warehouse_prefix,
+        catalog_uri=args.catalog_uri or None,
     )
-    checkpoint_scheme = "s3" if args.catalog_type == "glue" else "s3a"
+    checkpoint_scheme = "s3a"
+    ckpt_root_prefix = args.checkpoint_root.strip("/") or "checkpoints/stream_pageviews"
     checkpoint_path = (
-        f"{checkpoint_scheme}://{args.bucket}/checkpoints/stream_pageviews/{args.checkpoint_name}"
+        f"{checkpoint_scheme}://{args.bucket}/{ckpt_root_prefix}/{args.checkpoint_name}"
     )
     session_id = args.session_id.strip() or args.checkpoint_name
     manifest_dir = args.stream_manifest_dir.strip() or (
@@ -2054,6 +2014,9 @@ def run_stream(
         return 2
 
     spark.streams.addListener(MetricsListener())
+    sc = getattr(spark, "sparkContext", None)
+    if sc is not None and hasattr(sc, "setCheckpointDir"):
+        sc.setCheckpointDir(f"{checkpoint_path.rstrip('/')}/rdd_checkpoints")
 
     payload_schema = T.StructType(
         [
